@@ -62,24 +62,38 @@ export function isNonHttpImage(image: string): boolean {
 }
 
 /**
- * Default container ports for database images that publish nothing. Compose itself does not move a
- * service onto a port just because its image is a database; Flisk would otherwise assign a 4000-range
- * port that the container is not listening on (flisk#94). Only the image name before the tag is used;
- * a variable tag such as `postgres:${POSTGRES_VERSION:-18}-alpine` still resolves to `postgres`.
+ * Default container ports for well-known server images that publish nothing: databases, caches,
+ * brokers, search and object storage. Compose itself does not move a service onto a port just because
+ * of its image; Flisk would otherwise assign a 4000-range port that the container is not listening on
+ * (flisk#94, flisk-cli#155), so a neighbour's `redis://cache:4000` would be wrong. Only the last path
+ * segment of the image name before the tag is used: `minio/minio`, `bitnami/redis` and
+ * `docker.elastic.co/elasticsearch/elasticsearch:8` resolve by name, and a variable tag such as
+ * `postgres:${POSTGRES_VERSION:-18}-alpine` still resolves to `postgres`. For an image with several
+ * ports (rabbitmq 5672/15672, mailhog 1025/8025, minio 9000/9001) this is the main service port.
  */
-const DATABASE_IMAGE_PORTS: Record<string, number> = {
+const WELL_KNOWN_IMAGE_PORTS: Record<string, number> = {
   postgres: 5432,
   postgresql: 5432,
   mysql: 3306,
   mariadb: 3306,
   redis: 6379,
+  valkey: 6379,
   mongo: 27017,
   mongodb: 27017,
+  memcached: 11211,
+  rabbitmq: 5672,
+  nats: 4222,
+  "eclipse-mosquitto": 1883,
+  elasticsearch: 9200,
+  opensearch: 9200,
+  minio: 9000,
+  mailhog: 1025,
+  mailpit: 1025,
 };
 
 function defaultPortOfImage(image: string): number | undefined {
   const name = image.split("@")[0]?.split(":")[0]?.split("/").pop() ?? "";
-  return DATABASE_IMAGE_PORTS[name];
+  return Object.hasOwn(WELL_KNOWN_IMAGE_PORTS, name) ? WELL_KNOWN_IMAGE_PORTS[name] : undefined;
 }
 
 /**
@@ -1484,14 +1498,19 @@ registerDetector({
       // (flisk#3348, dilolabs/nosia). So the port comes from a single `expose:` entry, or from the localhost port the
       // healthcheck itself calls, or from the default container port of a well-known database image (flisk#94).
       // It stays private either way: nothing new is published or routed.
-      const listenPort =
+      const statedPort =
         selectedPort ??
         (ports.length === 0
-          ? ((healthOff
-              ? exposedPortOf(raw.expose)
-              : (exposedPortOf(raw.expose) ?? healthPortOf(raw.healthcheck))) ??
-            (typeof raw.image === "string" ? defaultPortOfImage(raw.image) : undefined))
+          ? healthOff
+            ? exposedPortOf(raw.expose)
+            : (exposedPortOf(raw.expose) ?? healthPortOf(raw.healthcheck))
           : undefined);
+      // Only when Compose states nothing; the plan labels it "(image default)", not "(from Compose)".
+      const imagePort =
+        statedPort === undefined && ports.length === 0 && typeof raw.image === "string"
+          ? defaultPortOfImage(raw.image)
+          : undefined;
+      const listenPort = statedPort ?? imagePort;
 
       candidates.push({
         kind: "service",
@@ -1509,6 +1528,7 @@ registerDetector({
         ...(envFile ? { envFile } : {}),
         ...(healthProbe !== undefined ? { healthCheck: healthProbe } : {}),
         ...(listenPort !== undefined ? { port: listenPort } : {}),
+        ...(imagePort !== undefined ? { portFromImage: true } : {}),
         ...(healthCheckPath ? { healthCheckPath } : {}),
         exposeViaProxy,
         ...(envKeys.length ? { envKeys } : {}),

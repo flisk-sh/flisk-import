@@ -37,6 +37,8 @@ export interface MergedService {
   /** Procfile commands retained for the importer's buildability check. */
   procfileCommands: string[];
   port?: number;
+  /** True when the port is a well-known image default, not a port the source states. */
+  portFromImage?: boolean;
   healthCheckPath?: string;
   exposeViaProxy?: boolean;
   language?: "bun" | "node";
@@ -215,6 +217,8 @@ function mergeGroup(
       });
     }
   }
+  if (merged.port !== undefined && ordered.find((c) => c.port !== undefined)?.portFromImage)
+    merged.portFromImage = true;
   for (const c of ordered) {
     for (const s of c.sources) {
       if (!merged.sources.some((m) => m.file === s.file && m.detector === s.detector)) {
