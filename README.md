@@ -133,3 +133,4 @@ A package's first version cannot be published through OIDC — npm has no truste
 for a name that does not exist yet. Version 0.2.2 was therefore published once with a
 token; every version after that publishes over OIDC from the release workflow.
 
+See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, checks, and pull requests.
