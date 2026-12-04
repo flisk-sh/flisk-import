@@ -403,7 +403,7 @@ export function planWrites(plan: ImportPlan, force: boolean): WritePlan {
       const fromProject = relative(projectRoot, absolute).split("\\").join("/");
       if (fromProject === ".." || fromProject.startsWith("../")) {
         notes.push(
-          `volume ${volume.source}:${volume.target} not written: it is outside the project`,
+          `volume ${volume.source}:${volume.target} not written: it is outside the project (code changes need \`tilt trigger ${service.name}\`)`,
         );
         return [];
       }
