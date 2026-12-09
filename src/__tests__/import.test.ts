@@ -790,6 +790,37 @@ describe("service names that normalise to the same value", () => {
       'note:      renamed from "My_API" (Compose names must be lowercase kebab-case)',
     );
   });
+
+  it("states the minimum-length rule, not kebab-case, when renaming a valid single-letter name", () => {
+    tree({
+      "docker-compose.yml": [
+        "services:",
+        "  a:",
+        "    image: nginx",
+        "  z:",
+        "    image: busybox",
+        "  db:",
+        "    image: postgres:16",
+        "",
+      ].join("\n"),
+    });
+    const plan = buildPlan(root);
+    const writes = planWrites(plan, false);
+    const names = writes.items.map((i) => i.service.name).sort();
+    expect(names).toEqual(["a-svc", "db", "z-svc"]);
+    for (const [name, original] of [
+      ["a-svc", "a"],
+      ["z-svc", "z"],
+    ] as const) {
+      const item = writes.items.find((i) => i.service.name === name);
+      const note = item?.notes.find((n) => n.startsWith("renamed from"));
+      expect(note).toContain(`renamed from "${original}"`);
+      expect(note).toContain("at least 2 characters");
+      expect(note).not.toContain("kebab-case");
+    }
+    const db = writes.items.find((i) => i.service.name === "db");
+    expect(db?.notes.some((n) => n.startsWith("renamed from"))).toBe(false);
+  });
 });
 
 describe("environment from Compose", () => {
