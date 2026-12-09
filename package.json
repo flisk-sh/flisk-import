@@ -1,6 +1,6 @@
 {
   "name": "flisk-import",
-  "version": "0.19.0",
+  "version": "0.19.1",
   "description": "Import a repository's Compose file into Flisk service.json files, or register its Tiltfile.",
   "type": "module",
   "license": "MIT",
