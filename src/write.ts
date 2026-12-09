@@ -1,5 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  fchmodSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import {
@@ -553,11 +561,25 @@ export function applyWrites(writes: WritePlan): WriteItem[] {
     const existing = existsSync(writes.env.path) ? readFileSync(writes.env.path, "utf8") : "";
     const lines = keys.map((key) => envLine(key, writes.env.add[key] as string));
     const block = `${existing && !existing.endsWith("\n") ? "\n" : ""}# From docker-compose.yml (flisk import)\n${lines.join("\n")}\n`;
-    writeFileSync(writes.env.path, existing + block);
-    mkdirSync(dirname(writes.env.path), { recursive: true });
+    appendPrivate(writes.env.path, block);
     if (writes.env.gitignore) ensureGitignored(writes.projectRoot, writes.env.gitignore);
   }
   return written;
+}
+
+/**
+ * Appends to a file that holds secrets, leaving it 0600 on POSIX. A new file is created with that mode and an existing
+ * one is tightened first, both before anything is written. Windows has no such permission bits.
+ */
+function appendPrivate(path: string, text: string): void {
+  mkdirSync(dirname(path), { recursive: true });
+  const fd = openSync(path, "a", 0o600);
+  try {
+    fchmodSync(fd, 0o600);
+    writeFileSync(fd, text);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export function manifestRelPath(plan: ImportPlan, item: WriteItem): string {
