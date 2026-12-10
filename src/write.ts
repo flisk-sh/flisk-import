@@ -549,6 +549,7 @@ export function planWrites(plan: ImportPlan, force: boolean): WritePlan {
         notes.push(`env_file ${file} not written: it is outside the project`);
         return [];
       }
+      if (!existsSync(absolute)) notes.push(`env_file ${file} not found in the project`);
       return [relative(serviceDir, absolute).split("\\").join("/")];
     });
     // File-backed secrets (secrets.files) and configs (flisk#3059)

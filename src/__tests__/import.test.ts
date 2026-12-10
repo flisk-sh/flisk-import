@@ -1632,6 +1632,24 @@ describe("Compose command, healthcheck, ports and restart", () => {
     });
     expect(formatPlan(plan, writes)).toContain("deploy.resources.reservations is not carried over");
   });
+
+  it("names an env_file that does not exist instead of writing it silently", () => {
+    tree({
+      "docker-compose.yml": [
+        "services:",
+        "  api:",
+        "    image: nginx:1",
+        "    env_file: [missing.env]",
+        "",
+      ].join("\n"),
+    });
+    const writes = planWrites(buildPlan(root), false);
+    const api = writes.items.find((i) => i.service.name === "api");
+    expect(api?.notes).toContain("env_file missing.env not found in the project");
+    applyWrites(writes);
+    const manifest = JSON.parse(readFileSync(serviceJson("api"), "utf8"));
+    expect(manifest.envFile).toEqual(["../../../missing.env"]);
+  });
 });
 
 describe("Compose stop_grace_period, network aliases, extra_hosts, ulimits and container_name", () => {
