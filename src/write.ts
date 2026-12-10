@@ -166,6 +166,21 @@ function envLine(key: string, value: string): string {
     : `${key}=${JSON.stringify(value)}`;
 }
 
+/**
+ * Why a Compose name had to change to its Flisk resource name. A name that is already
+ * lowercase kebab-case (`a`, `z`) was not renamed for its casing: the service schema
+ * requires 2 to 64 characters and a leading letter, and the reason must name the rule
+ * that actually fired (flisk-sh/flisk-cli#598).
+ */
+function renameReason(originalName: string): string {
+  if (!validateName("Resource name", originalName).valid)
+    return "Compose names must be lowercase kebab-case";
+  if (!/^[a-z]/.test(originalName)) return "Flisk resource names must start with a letter";
+  if (originalName.length < 2) return "Flisk service names are at least 2 characters";
+  if (originalName.length > 64) return "Flisk service names are at most 64 characters";
+  return "Compose names must be lowercase kebab-case";
+}
+
 function existingPort(path: string): number | undefined {
   try {
     const port = JSON.parse(readFileSync(path, "utf8")).port;
@@ -252,9 +267,7 @@ export function planWrites(plan: ImportPlan, force: boolean): WritePlan {
     const status: WriteStatus = !exists ? "create" : force ? "overwrite" : "exists";
     const notes: string[] = [];
     if (service.originalName && service.originalName !== service.name)
-      notes.push(
-        `renamed from "${service.originalName}" (Compose names must be lowercase kebab-case)`,
-      );
+      notes.push(`renamed from "${service.originalName}" (${renameReason(service.originalName)})`);
 
     // A file this run replaces does not count against itself; a kept one keeps its port.
     if (status === "overwrite") used.delete(path);
