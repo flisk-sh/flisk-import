@@ -39,6 +39,8 @@ export interface Candidate {
   healthCheck?: HealthCheckProbe | false;
   /** The port the service listens on inside its container, as stated by the source. */
   port?: number;
+  /** True when `port` is the image's well-known default because the source states no port. */
+  portFromImage?: boolean;
   /** HTTP path found in a Compose healthcheck, when it uses an explicit URL. */
   healthCheckPath?: string;
   /** Whether Flisk should expose this service through its Traefik router. */

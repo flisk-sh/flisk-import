@@ -1,3 +1,4 @@
+import type { MergedService } from "./merge.js";
 import type { ImportPlan } from "./plan.js";
 import type { VolumeMount } from "./types.js";
 import type { WritePlan } from "./write.js";
@@ -79,6 +80,14 @@ function healthCheckText(healthCheck: HealthCheck): string {
 }
 
 /** The printed plan: what was found, where it came from, what conflicts, what was not translated. */
+/** Where a service's port came from, as the plan states it. */
+function portOrigin(service: MergedService, port: unknown): string {
+  if (port === service.port) return service.portFromImage ? "(image default)" : "(from Compose)";
+  return service.image && !service.dockerfile
+    ? `(assigned, no default known for ${service.image})`
+    : "(assigned)";
+}
+
 export function formatPlan(plan: ImportPlan, writes: WritePlan): string {
   const out: string[] = [];
   const jobs = plan.services.filter((s) => s.kind === "job").length;
@@ -106,15 +115,14 @@ export function formatPlan(plan: ImportPlan, writes: WritePlan): string {
     else if (service.image) out.push(`    image:     ${service.image}`);
     const manifest = item && item.status !== "exists" ? item.manifest : undefined;
     if (manifest) {
-      out.push(
-        `    port:      ${manifest.port} ${manifest.port === service.port ? "(from Compose)" : "(assigned)"}`,
-      );
-      const extraPorts = list<ExtraPort>(manifest.extraPorts);
-      if (extraPorts.length)
-        out.push(`    extraPorts: ${extraPorts.map(extraPortText).join(", ")}`);
+      out.push(`    port:      ${manifest.port} ${portOrigin(service, manifest.port)}`);
       out.push(
         manifest.exposeViaProxy === false
-          ? `    proxy:     none, private (${service.port === undefined ? "no single published port" : `${service.port} is a database or broker port`})`
+          ? `    proxy:     none, private (${
+              service.port === undefined || service.portFromImage
+                ? "no single published port"
+                : `${service.port} is a database or broker port`
+            })`
           : "    proxy:     routed through Traefik",
       );
       const volumes = list<WrittenVolume>(manifest.volumes);

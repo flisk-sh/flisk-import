@@ -2998,6 +2998,69 @@ services:
     expect(byName.get("my")?.manifest.exposeViaProxy).toBe(false);
     expect(byName.get("redis")?.manifest.exposeViaProxy).toBe(false);
     expect(byName.get("mongo")?.manifest.exposeViaProxy).toBe(false);
-    expect(formatPlan(plan, writes)).toContain("port:      5432 (from Compose)");
+    expect(formatPlan(plan, writes)).toContain("port:      5432 (image default)");
+  });
+
+  it("covers the well-known caches, brokers, search and object stores (flisk-cli#155)", () => {
+    const images: Record<string, [string, number]> = {
+      cache: ["redis:7", 6379],
+      kv: ["valkey/valkey:8", 6379],
+      memo: ["memcached:1.6", 11211],
+      mq: ["rabbitmq:3-management", 5672],
+      bus: ["nats:2", 4222],
+      mqtt: ["eclipse-mosquitto:2", 1883],
+      search: ["docker.elastic.co/elasticsearch/elasticsearch:8.15.0", 9200],
+      os: ["opensearchproject/opensearch:2", 9200],
+      objects: ["minio/minio:latest", 9000],
+      mail: ["mailhog/mailhog", 1025],
+      pit: ["axllent/mailpit:v1", 1025],
+      maria: ["mariadb:11", 3306],
+    };
+    tree({
+      "docker-compose.yml": `services:\n${Object.entries(images)
+        .map(([name, [image]]) => `  ${name}:\n    image: ${image}\n`)
+        .join("")}`,
+    });
+
+    const plan = buildPlan(root);
+    const writes = planWrites(plan, false);
+    applyWrites(writes);
+    const text = formatPlan(plan, writes);
+    for (const [name, [, port]] of Object.entries(images)) {
+      expect(JSON.parse(readFileSync(serviceJson(name), "utf8")).port, name).toBe(port);
+    }
+    expect(text).toContain("port:      6379 (image default)");
+    expect(text).toContain("port:      9200 (image default)");
+    expect(text).not.toContain("(assigned");
+    expect(text).not.toContain("9000 is a database or broker port");
+  });
+
+  it("keeps a declared port over the image default, and names an unknown image", () => {
+    tree({
+      "docker-compose.yml": `
+services:
+  cache:
+    image: redis:7
+    expose: ["6380"]
+  queue:
+    image: rabbitmq:3
+    ports: ["5673:5673"]
+  custom:
+    image: acme/worker:2
+`,
+    });
+
+    const plan = buildPlan(root);
+    const writes = planWrites(plan, false);
+    applyWrites(writes);
+    const manifest = (name: string) => JSON.parse(readFileSync(serviceJson(name), "utf8"));
+    const text = formatPlan(plan, writes);
+
+    expect(manifest("cache").port).toBe(6380);
+    expect(manifest("queue").port).toBe(5673);
+    expect(manifest("custom").port).toBeGreaterThanOrEqual(4000);
+    expect(text).toContain("port:      6380 (from Compose)");
+    expect(text).toContain("port:      5673 (from Compose)");
+    expect(text).toMatch(/port: {6}\d+ \(assigned, no default known for acme\/worker:2\)/);
   });
 });
