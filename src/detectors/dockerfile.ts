@@ -8,13 +8,13 @@ function instructions(text: string): { line: number; text: string }[] {
   const out: { line: number; text: string }[] = [];
   let pending: { line: number; text: string } | null = null;
   text.split(/\r?\n/).forEach((raw, index) => {
-    const trimmed = raw.trim();
+    const trimmed = trimInstructionEdges(raw);
     if (!pending && (trimmed === "" || trimmed.startsWith("#"))) return;
     if (pending && trimmed.startsWith("#")) return;
     const continued = trimmed.endsWith("\\");
-    const piece = continued ? trimmed.slice(0, -1).trim() : trimmed;
+    const piece = continued ? trimInstructionEdges(trimmed.slice(0, -1)) : trimmed;
     pending = pending
-      ? { line: pending.line, text: `${pending.text} ${piece}`.trim() }
+      ? { line: pending.line, text: trimInstructionEdges(`${pending.text} ${piece}`) }
       : { line: index + 1, text: piece };
     if (!continued) {
       out.push(pending);
@@ -25,18 +25,72 @@ function instructions(text: string): { line: number; text: string }[] {
   return out;
 }
 
-function cmdToString(args: string): string {
+const DEFAULT_SHELL = ["/bin/sh", "-c"];
+
+function isInstructionWhitespace(char: string): boolean {
+  return /\s/.test(char);
+}
+
+function isArgumentPaddingWhitespace(char: string): boolean {
+  return char === "\u0085" || isInstructionWhitespace(char);
+}
+
+function trimInstructionEdges(text: string): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && isArgumentPaddingWhitespace(text[start])) start += 1;
+  while (end > start && isArgumentPaddingWhitespace(text[end - 1])) end -= 1;
+  return text.slice(start, end);
+}
+
+type DockerfileCommand =
+  | { form: "exec"; argv: string[] }
+  | { form: "shell"; text: string; shell: string[] };
+
+function parseCommand(args: string, shell: string[]): DockerfileCommand {
   if (args.startsWith("[")) {
     try {
       const parsed = JSON.parse(args);
       if (Array.isArray(parsed) && parsed.every((p) => typeof p === "string")) {
-        return parsed.join(" ");
+        return { form: "exec", argv: parsed };
       }
     } catch {
       // not exec form after all: fall through and keep the text
     }
   }
-  return args;
+  return { form: "shell", text: args, shell: [...shell] };
+}
+
+function shellQuote(arg: string, force = false): string {
+  if (!force && /^[A-Za-z0-9_./:@%+=,-]+$/.test(arg)) return arg;
+  return `'${arg.replaceAll("'", `'\\''`)}'`;
+}
+
+function execToString(argv: string[]): string {
+  return argv.map((arg) => shellQuote(arg)).join(" ");
+}
+
+function commandToString(command: DockerfileCommand): string {
+  return command.form === "exec" ? execToString(command.argv) : command.text;
+}
+
+/**
+ * The command Docker runs, in the text form the detector already uses for CMD. Docker appends CMD
+ * to an exec ENTRYPOINT. A shell CMD becomes an argument of the shell active when that CMD was
+ * defined. A shell ENTRYPOINT already runs through the shell, so Docker does not use CMD with it.
+ */
+function combinedCommand(
+  entrypoint: DockerfileCommand | undefined,
+  cmd: DockerfileCommand | undefined,
+): string | undefined {
+  if (!entrypoint) {
+    const command = cmd ? commandToString(cmd) : undefined;
+    return command || undefined;
+  }
+  if (entrypoint.form === "shell") return entrypoint.text || undefined;
+  if (!cmd) return execToString(entrypoint.argv) || undefined;
+  if (cmd.form === "exec") return execToString([...entrypoint.argv, ...cmd.argv]) || undefined;
+  return `${execToString([...entrypoint.argv, ...cmd.shell])} ${shellQuote(cmd.text, true)}`;
 }
 
 registerDetector({
@@ -47,16 +101,51 @@ registerDetector({
     let skips: Skip[] = [];
     // Only the last build stage is the image that runs.
     let ports: number[] = [];
-    let command: string | undefined;
+    let entrypoint: DockerfileCommand | undefined;
+    let cmd: DockerfileCommand | undefined;
+    let cmdSetInStage = false;
+    let shell = [...DEFAULT_SHELL];
+    type StageConfig = {
+      ports: number[];
+      entrypoint: DockerfileCommand | undefined;
+      cmd: DockerfileCommand | undefined;
+      shell: string[];
+    };
+    const stages = new Map<string, StageConfig>();
+    let currentStage: string | undefined;
+    const saveStage = () => {
+      if (currentStage) {
+        stages.set(currentStage, { ports: [...ports], entrypoint, cmd, shell: [...shell] });
+      }
+    };
     for (const ins of instructions(readFileSync(absPath, "utf8"))) {
-      const [keyword = "", ...rest] = ins.text.split(/\s+/);
-      const args = rest.join(" ");
+      let keywordEnd = 0;
+      while (keywordEnd < ins.text.length && !isInstructionWhitespace(ins.text[keywordEnd])) {
+        keywordEnd += 1;
+      }
+      const keyword = ins.text.slice(0, keywordEnd);
+      let argsStart = keywordEnd;
+      while (argsStart < ins.text.length && isArgumentPaddingWhitespace(ins.text[argsStart])) {
+        argsStart += 1;
+      }
+      const args = ins.text.slice(argsStart);
+      const rest = args ? args.split(/\s+/) : [];
       switch (keyword.toUpperCase()) {
-        case "FROM":
-          ports = [];
+        case "FROM": {
+          const tokens = rest;
+          const reference = tokens.find((token) => !token.startsWith("--"));
+          const asIndex = tokens.findIndex((token) => token.toUpperCase() === "AS");
+          currentStage = asIndex >= 0 ? tokens[asIndex + 1]?.toLowerCase() : undefined;
+          const inherited = reference ? stages.get(reference.toLowerCase()) : undefined;
+          ports = inherited ? [...inherited.ports] : [];
           skips = [];
-          command = undefined;
+          entrypoint = inherited?.entrypoint;
+          cmd = inherited?.cmd;
+          cmdSetInStage = false;
+          shell = inherited ? [...inherited.shell] : [...DEFAULT_SHELL];
+          saveStage();
           break;
+        }
         case "EXPOSE":
           for (const token of rest) {
             if (!token) continue;
@@ -74,10 +163,21 @@ registerDetector({
             }
           }
           break;
+        case "SHELL": {
+          const parsed = parseCommand(args, shell);
+          if (parsed.form === "exec" && parsed.argv.length > 0) shell = [...parsed.argv];
+          break;
+        }
+        case "ENTRYPOINT":
+          entrypoint = parseCommand(args, shell);
+          if (!cmdSetInStage) cmd = undefined;
+          break;
         case "CMD":
-          command = cmdToString(args);
+          cmd = parseCommand(args, shell);
+          cmdSetInStage = true;
           break;
       }
+      saveStage();
     }
     const distinct = [...new Set(ports)];
     if (distinct.length > 1) {
@@ -87,6 +187,7 @@ registerDetector({
         reason: `EXPOSE lists several ports (${distinct.join(", ")}); port not imported`,
       });
     }
+    const command = combinedCommand(entrypoint, cmd);
     const candidate: Candidate = {
       kind: "service",
       dir,
