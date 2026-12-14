@@ -1,6 +1,6 @@
 {
-  "$schema": "https://biomejs.dev/schemas/2.5.15/schema.json",
-  "files": { "includes": ["**", "!**/node_modules", "!**/dist"] },
+  "$schema": "https://biomejs.dev/schemas/2.6.10/schema.json",
+  "files": { "includes": ["**", "!**/node_modules", "!**/dist", "!e2e/corpus/invalid-yaml"] },
   "formatter": { "indentStyle": "space", "indentWidth": 2, "lineWidth": 100 },
   "linter": { "rules": { "preset": "recommended" } },
   "assist": { "actions": { "source": { "organizeImports": "on" } } },

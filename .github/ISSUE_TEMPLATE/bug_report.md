@@ -1,4 +1,5 @@
 ---
+
 name: Bug report
 about: Report an import issue with a sample repo or Compose file
 labels: bug

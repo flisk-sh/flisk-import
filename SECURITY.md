@@ -7,6 +7,7 @@ Please do not open a public GitHub issue for security vulnerabilities.
 Instead, report security issues privately using [GitHub Security Advisories](https://github.com/flisk-sh/flisk-import/security/advisories/new).
 
 Include:
+
 - A description of the vulnerability and its potential impact
 - Steps to reproduce or a proof of concept
 - Any affected versions or configurations
