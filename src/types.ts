@@ -99,9 +99,7 @@ export interface ConfigFile {
 }
 
 export type DependsOnCondition =
-  | "service_started"
-  | "service_healthy"
-  | "service_completed_successfully";
+  "service_started" | "service_healthy" | "service_completed_successfully";
 
 export interface ModelRef {
   name: string;
