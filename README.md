@@ -1,6 +1,6 @@
 # flisk import
 
-Import the services in a repo's Compose file into [Flisk](https://github.com/flisk-sh/flisk) as `service.json` files, or register the repo's own Tiltfile so `flisk up` runs it. This is the Compose first tier of flisk-sh/flisk#511.
+Import the services in a repo's Compose file into [Flisk](https://github.com/flisk-sh/flisk-cli) as `service.json` files, or register the repo's own Tiltfile so `flisk up` runs it. This is the Compose first tier of flisk-sh/flisk#511.
 
 ## Quick start
 
