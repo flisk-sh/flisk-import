@@ -60,7 +60,7 @@ jobs:
 
       - name: Install and verify
         run: |
-          npm install
+          npm install --ignore-scripts
           npm run typecheck
           npm run lint
           npm run test
