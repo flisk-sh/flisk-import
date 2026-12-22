@@ -44,8 +44,7 @@ function trimInstructionEdges(text: string): string {
 }
 
 type DockerfileCommand =
-  | { form: "exec"; argv: string[] }
-  | { form: "shell"; text: string; shell: string[] };
+  { form: "exec"; argv: string[] } | { form: "shell"; text: string; shell: string[] };
 
 function parseCommand(args: string, shell: string[]): DockerfileCommand {
   if (args.startsWith("[")) {
