@@ -58,9 +58,11 @@ jobs:
       - name: Install a trusted-publishing-capable npm CLI
         run: npm install --ignore-scripts --global npm@12.2.0
 
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+
       - name: Install and verify
         run: |
-          npm install --ignore-scripts
+          bun install --ignore-scripts --frozen-lockfile
           npm run typecheck
           npm run lint
           npm run test
