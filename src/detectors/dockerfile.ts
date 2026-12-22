@@ -116,6 +116,7 @@ registerDetector({
     let shell = [...DEFAULT_SHELL];
     type StageConfig = {
       ports: number[];
+      skips: Skip[];
       entrypoint: DockerfileCommand | undefined;
       cmd: DockerfileCommand | undefined;
       shell: string[];
@@ -124,7 +125,13 @@ registerDetector({
     let currentStage: string | undefined;
     const saveStage = () => {
       if (currentStage) {
-        stages.set(currentStage, { ports: [...ports], entrypoint, cmd, shell: [...shell] });
+        stages.set(currentStage, {
+          ports: [...ports],
+          skips: [...skips],
+          entrypoint,
+          cmd,
+          shell: [...shell],
+        });
       }
     };
     for (const ins of instructions(readFileSync(absPath, "utf8"))) {
@@ -147,7 +154,7 @@ registerDetector({
           currentStage = asIndex >= 0 ? tokens[asIndex + 1]?.toLowerCase() : undefined;
           const inherited = reference ? stages.get(reference.toLowerCase()) : undefined;
           ports = inherited ? [...inherited.ports] : [];
-          skips = [];
+          skips = inherited ? [...inherited.skips] : [];
           entrypoint = inherited?.entrypoint;
           cmd = inherited?.cmd;
           cmdSetInStage = false;

@@ -333,6 +333,35 @@ describe("dockerfile detector", () => {
     expect(cleared.candidates[0]?.port).toBeUndefined();
   });
 
+  it("keeps EXPOSE diagnostics from an inherited stage and drops them for an unrelated image", () => {
+    const base = ["FROM alpine AS Base", "ARG PORT=4000", "EXPOSE 3000 $PORT"];
+    const diagnostic = {
+      file: "Dockerfile",
+      detector: "dockerfile",
+      line: 3,
+      reason: "EXPOSE uses a variable; port not imported",
+    };
+
+    const inherited = parseDockerfile([...base, "FROM base", ""]);
+    expect(inherited.candidates[0]?.port).toBe(3000);
+    expect(inherited.skips).toEqual([diagnostic]);
+
+    // A sibling stage's own diagnostic must not reach the shared base or the final stage.
+    const sibling = parseDockerfile([
+      ...base,
+      "FROM base AS sibling",
+      "EXPOSE $OTHER",
+      "FROM base AS middle",
+      "FROM middle",
+      "",
+    ]);
+    expect(sibling.skips).toEqual([diagnostic]);
+
+    const unrelated = parseDockerfile([...base, "FROM alpine", ""]);
+    expect(unrelated.candidates[0]?.port).toBeUndefined();
+    expect(unrelated.skips).toEqual([]);
+  });
+
   it("clears inherited CMD when a stage overrides ENTRYPOINT", () => {
     const result = parseDockerfile([
       "FROM alpine AS base",
