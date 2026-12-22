@@ -48,10 +48,41 @@ function containerPort(entry: unknown): number | undefined {
   return /^\d+$/.test(first) ? Number.parseInt(first, 10) : undefined;
 }
 
-/** Well-known non-HTTP ports: SSH, SMTP, ZooKeeper, MQTT, then databases and brokers. */
-const NON_HTTP_PORTS = new Set([
-  22, 25, 1883, 2181, 3306, 5432, 5672, 6379, 9092, 9200, 11211, 27017,
-]);
+export interface NonHttpService {
+  readonly port?: number;
+  readonly images?: readonly string[];
+  readonly reason: string;
+}
+
+/** Well-known non-HTTP protocols, ports, and images. */
+export const NON_HTTP_SERVICES: readonly NonHttpService[] = [
+  { port: 22, images: ["openssh-server"], reason: "SSH" },
+  { port: 25, reason: "SMTP" },
+  { port: 1883, reason: "MQTT" },
+  { port: 2181, images: ["zookeeper"], reason: "ZooKeeper" },
+  { port: 3306, images: ["mysql", "mariadb"], reason: "MySQL / MariaDB" },
+  { port: 5432, images: ["postgres"], reason: "PostgreSQL" },
+  { port: 5672, images: ["rabbitmq"], reason: "RabbitMQ AMQP" },
+  { port: 6379, images: ["redis", "valkey"], reason: "Redis / Valkey" },
+  { port: 9092, images: ["kafka"], reason: "Kafka" },
+  { port: 9200, reason: "Elasticsearch" },
+  { port: 11211, images: ["memcached"], reason: "Memcached" },
+  { port: 27017, images: ["mongo", "mongodb"], reason: "MongoDB" },
+];
+
+const NON_HTTP_PORTS = new Set(
+  NON_HTTP_SERVICES.flatMap((s) => (s.port !== undefined ? [s.port] : [])),
+);
+
+/** Images whose primary service protocol is not HTTP. Matched against the image name, not its tag. */
+const NON_HTTP_IMAGE = new RegExp(
+  `(^|/)(${NON_HTTP_SERVICES.flatMap((s) => s.images ?? []).join("|")})(:|@|$)`,
+  "i",
+);
+
+export function isNonHttpImage(image: string): boolean {
+  return NON_HTTP_IMAGE.test(image);
+}
 
 /**
  * Default container ports for database images that publish nothing. Compose itself does not move a
@@ -564,7 +595,33 @@ function envNames(environment: unknown): string[] {
   return isObj(environment) ? Object.keys(environment) : [];
 }
 
-/** Literal environment values; interpolated ones (`${VAR}`) and empty entries are left for the user. */
+/** Whether a value holds an unescaped `${VAR}` interpolation opener. */
+function hasUnescapedBracedInterpolation(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    if (value[i] !== "$") continue;
+    if (value[i + 1] === "$") {
+      i++;
+      continue;
+    }
+    if (value[i + 1] === "{") return true;
+  }
+  return false;
+}
+
+/** Whether a value holds an unescaped unbraced `$VAR` reference. */
+function hasUnbracedComposeReference(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    if (value[i] !== "$") continue;
+    if (value[i + 1] === "$") {
+      i++;
+      continue;
+    }
+    if (/^[A-Za-z_]/.test(value.slice(i + 1))) return true;
+  }
+  return false;
+}
+
+/** Literal environment values; interpolated ones (`$VAR` or `${VAR}`) and empty entries are left for the user. */
 function envValues(environment: unknown): Record<string, string> {
   const pairs: [string, unknown][] = Array.isArray(environment)
     ? environment
@@ -577,7 +634,12 @@ function envValues(environment: unknown): Record<string, string> {
   for (const [key, raw] of pairs) {
     if (raw === null || raw === undefined || typeof raw === "object") continue;
     const value = String(raw);
-    if (value.includes("${") || value.includes("\n")) continue;
+    if (
+      hasUnescapedBracedInterpolation(value) ||
+      hasUnbracedComposeReference(value) ||
+      value.includes("\n")
+    )
+      continue;
     out[key] = value;
   }
   return out;
@@ -599,20 +661,41 @@ function expressionEnd(text: string, start: number): number | undefined {
       if (end === undefined) return undefined;
       i = end;
     } else if (text[i] === "}") return i + 1;
-    else if (text[i] === "\n" || text[i] === "$") return undefined;
-    else i++;
+    else if (text[i] === "\n") return undefined;
+    else if (text[i] === "$") {
+      if (text[i + 1] === "$") {
+        i += 2;
+        continue;
+      }
+      i = unbracedReferenceEnd(text, i) ?? i + 1;
+    } else i++;
   }
   return undefined;
 }
 
+/** The end of the unbraced `$VAR` reference that starts at `start`; undefined when it is not one. */
+function unbracedReferenceEnd(text: string, start: number): number | undefined {
+  if (text[start] !== "$") return undefined;
+  const name = /^[A-Za-z_][A-Za-z0-9_]*/.exec(text.slice(start + 1))?.[0];
+  return name ? start + 1 + name.length : undefined;
+}
+
+/** The end of a braced or unbraced Compose reference that starts at `start`. */
+function referenceEnd(text: string, start: number): number | undefined {
+  return text.startsWith("${", start)
+    ? expressionEnd(text, start)
+    : unbracedReferenceEnd(text, start);
+}
+
 /**
- * A value that is nothing but Compose interpolation: `${URL}`, `${PORT:-80}`, `${PORT-80}`, nested `${A:-${B:-file}}`.
- * It holds no secret itself (a default is what the project's Compose file already commits), so it stays in `env`.
+ * A value that is nothing but Compose interpolation: `$URL`, `${URL}`, `${PORT:-80}`, `${PORT-80}`,
+ * nested `${A:-${B:-file}}`. It holds no secret itself (a default is what the project's Compose file already
+ * commits), so it stays in `env`.
  */
 export function isComposeExpression(value: string): boolean {
   let i = 0;
   while (i < value.length) {
-    const end = expressionEnd(value, i);
+    const end = referenceEnd(value, i);
     if (end === undefined) return false;
     i = end;
   }
@@ -620,28 +703,35 @@ export function isComposeExpression(value: string): boolean {
 }
 
 /**
- * A value that mixes Compose expressions with literal text (`${SERVER_NAME:-localhost, :443}, php:80`), every `${`
- * starting a valid expression. Undefined when it is not one; else the literal text with the expressions taken out.
+ * A value that mixes Compose expressions with literal text (`${SERVER_NAME:-localhost, :443}, php:80`,
+ * `db-$DB_NAME`), every unescaped reference starting a valid expression. A dollar that starts neither form is
+ * literal text. Undefined when it is not one; else the literal text with the expressions taken out.
  */
 export function composeTemplateText(value: string): string | undefined {
-  if (!value.includes("${") || value.includes("\n")) return undefined;
+  if (value.includes("\n")) return undefined;
   let literal = "";
+  let sawReference = false;
   let i = 0;
   while (i < value.length) {
-    if (value.startsWith("${", i)) {
-      const end = expressionEnd(value, i);
-      if (end === undefined) return undefined;
-      i = end;
-    } else {
-      if (value[i] === "$" && value[i + 1] !== "$") return undefined;
-      literal += value[i];
-      i++;
+    if (value[i] === "$" && value[i + 1] === "$") {
+      literal += "$";
+      i += 2;
+      continue;
     }
+    const end = referenceEnd(value, i);
+    if (end !== undefined) {
+      sawReference = true;
+      i = end;
+      continue;
+    }
+    if (value[i] === "$" && value[i + 1] === "{") return undefined;
+    literal += value[i];
+    i++;
   }
-  return literal;
+  return sawReference ? literal : undefined;
 }
 
-/** Values with `${VAR}` references (alone or in literal text), which service.json `env` can keep as they are (Flisk 1.4.24). */
+/** Values with `$VAR` or `${VAR}` references (alone or in literal text), which service.json `env` can keep as they are (Flisk 1.4.24). */
 function envReferences(environment: unknown): Record<string, string> {
   const pairs: [string, unknown][] = Array.isArray(environment)
     ? environment
@@ -987,7 +1077,7 @@ registerDetector({
       absComposeDir,
       ...(composeDir ? composeDir.split("/").map(() => "..") : []),
     );
-    const projectRoot = findProjectBoundary(absComposeDir);
+    const projectRoot = findProjectBoundary(planRoot);
 
     interface TopLevelDef {
       name: string;
@@ -1132,6 +1222,7 @@ registerDetector({
 
       let dir = composeDir;
       let dockerfile: string | undefined;
+      let buildTarget: string | undefined;
       let standalone = true;
       if (raw.build !== undefined) {
         const build = isObj(raw.build) ? raw.build : { context: raw.build };
@@ -1152,6 +1243,7 @@ registerDetector({
         dir = resolved === "." ? "" : resolved;
         standalone = false;
         dockerfile = typeof build.dockerfile === "string" ? build.dockerfile : "Dockerfile";
+        if (typeof build.target === "string" && build.target.length > 0) buildTarget = build.target;
       }
 
       const ports = [
@@ -1287,12 +1379,19 @@ registerDetector({
           reason: `service "${name}" ${key} ${JSON.stringify(raw[key])} has values Flisk does not accept; not used`,
         });
       }
+      // Any single published port that is not a known database/broker port is treated as HTTP,
+      // including 8000 and 8080. A service whose image primarily serves another protocol, or one
+      // with no published port, stays private.
+      const nonHttpImage = typeof raw.image === "string" && isNonHttpImage(raw.image);
+      const exposeViaProxy =
+        selectedPort !== undefined && !NON_HTTP_PORTS.has(selectedPort) && !nonHttpImage;
       // Every published port stays published on the same host address (service.json extraPorts). The routed port too,
       // when Compose gives it a host side ("${APP_PORT:-8000}:8000"), so the app is still reachable without Traefik
       // (and in an exported docker-compose.yml); a bare routed "8000" is reached through Traefik only.
-      const proxied = selectedPort !== undefined && !NON_HTTP_PORTS.has(selectedPort);
       const extraPorts = (Array.isArray(raw.ports) ? raw.ports : [])
-        .filter((entry) => containerPort(entry) !== selectedPort || !proxied || hasHostSide(entry))
+        .filter(
+          (entry) => containerPort(entry) !== selectedPort || !exposeViaProxy || hasHostSide(entry),
+        )
         .map(publishedPort)
         .filter((p): p is ExtraPort => p !== undefined);
       let sidecarOf: string | undefined;
@@ -1461,9 +1560,6 @@ registerDetector({
         }
       }
 
-      // Any single published port that is not a known database/broker port is treated as HTTP,
-      // including 8000 and 8080; a service with no published port stays private, as in Compose.
-      const exposeViaProxy = selectedPort !== undefined && !NON_HTTP_PORTS.has(selectedPort);
       // A service that publishes nothing still listens somewhere inside its container. Flisk passes the service.json
       // port to the container as $PORT, and apps such as Rails/Puma bind to it; an assigned placeholder (4000-4999)
       // therefore moves the app off the port its own healthcheck probes, and the container never turns healthy
@@ -1486,6 +1582,7 @@ registerDetector({
         standalone,
         ...(typeof raw.image === "string" ? { image: raw.image } : {}),
         ...(dockerfile ? { dockerfile } : {}),
+        ...(buildTarget ? { buildTarget } : {}),
         ...(command ? { command } : {}),
         ...(containerCommand ? { containerCommand } : {}),
         ...(containerEntrypoint ? { containerEntrypoint } : {}),

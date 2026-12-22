@@ -22,6 +22,8 @@ export interface Candidate {
   image?: string;
   /** Dockerfile path relative to `dir`. */
   dockerfile?: string;
+  /** Compose build.target, kept only so the plan can say which stage Compose used. */
+  buildTarget?: string;
   command?: string;
   /** Compose `command` as the argument vector for container.command (`$$` and `${VAR}` as written). */
   containerCommand?: string[];
@@ -46,11 +48,12 @@ export interface Candidate {
   /** Environment variable names. */
   envKeys?: string[];
   /**
-   * Literal values the source states for those names. They go to the project .env (gitignored), never into
-   * service.json; a value that uses Compose interpolation (`${VAR}`) is left out.
+   * Literal values the source states for those names. Plain literals may be committed in service.json `env`;
+   * credential-shaped or high-entropy ones go to the project .env (gitignored). A value that uses Compose
+   * interpolation (`${VAR}`) is left out.
    */
   env?: Record<string, string>;
-  /** Values that are only Compose interpolation (`${VAR}`, `${VAR:-default}`), kept as written for service.json `env`. */
+  /** Values that use Compose interpolation (`${VAR}`, `${VAR:-default}`); the writer commits or secrets them by name and default. */
   envRefs?: Record<string, string>;
   dependsOn?: string[];
   /** Compose depends_on conditions by raw dependency name, when Compose states one (flisk 1.4.28 dependsOn objects). */
@@ -96,9 +99,7 @@ export interface ConfigFile {
 }
 
 export type DependsOnCondition =
-  | "service_started"
-  | "service_healthy"
-  | "service_completed_successfully";
+  "service_started" | "service_healthy" | "service_completed_successfully";
 
 export interface ModelRef {
   name: string;

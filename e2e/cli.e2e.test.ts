@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -31,6 +32,10 @@ beforeEach(() => {
 afterEach(() => rmSync(work, { recursive: true, force: true }));
 
 describe("flisk-import (built CLI)", () => {
+  it.skipIf(process.platform === "win32")("marks the built CLI executable on POSIX", () => {
+    expect(statSync(CLI).mode & 0o111).toBe(0o111);
+  });
+
   it("--dry-run prints the root Compose plan and writes nothing", () => {
     const r = run(["shop", "--dry-run"]);
     expect(r.code).toBe(0);
@@ -98,11 +103,11 @@ describe("flisk-import (built CLI)", () => {
     expect(existsSync(join(repo, "services", "shop", "api", "service.json"))).toBe(true);
   });
 
-  it("requires the root docker-compose.yml and ignores nested files", () => {
+  it("requires a root Compose file and ignores nested files", () => {
     rmSync(join(repo, "docker-compose.yml"));
     const r = run(["shop", "--dry-run"]);
     expect(r.code).toBe(1);
-    expect(r.err).toContain("No root docker-compose.yml found");
+    expect(r.err).toContain("No root Compose file found");
     expect(existsSync(join(repo, "services"))).toBe(false);
   });
 
