@@ -520,7 +520,7 @@ export function planWrites(plan: ImportPlan, force: boolean): WritePlan {
       const fromProject = relative(projectRoot, absolute).split("\\").join("/");
       if (fromProject === ".." || fromProject.startsWith("../")) {
         notes.push(
-          `volume ${volume.source}:${volume.target} not written: it is outside the project (source mount and live reload dropped; code changes need \`tilt trigger ${service.name}\`)`,
+          `volume ${volume.source}:${volume.target} not written: it is outside the project (source mount and live reload dropped; edits there do not reach the container)`,
         );
         return [];
       }
