@@ -9,3 +9,20 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+  - package-ecosystem: "docker"
+    directories:
+      - "/e2e/corpus/build-and-image/app"
+      - "/e2e/corpus/custom-dockerfile/svc/docker"
+      - "/e2e/corpus/django-celery/backend"
+      - "/e2e/corpus/node-api-build/api"
+      - "/e2e/corpus/rails-sidekiq"
+      - "/e2e/corpus/worker-no-ports"
+    schedule:
+      interval: "monthly"
+    open-pull-requests-limit: 1
+    groups:
+      minor-and-patch:
+        update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
