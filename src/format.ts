@@ -116,6 +116,9 @@ export function formatPlan(plan: ImportPlan, writes: WritePlan): string {
     const manifest = item && item.status !== "exists" ? item.manifest : undefined;
     if (manifest) {
       out.push(`    port:      ${manifest.port} ${portOrigin(service, manifest.port)}`);
+      const extraPorts = list<ExtraPort>(manifest.extraPorts);
+      if (extraPorts.length)
+        out.push(`    extraPorts: ${extraPorts.map(extraPortText).join(", ")}`);
       out.push(
         manifest.exposeViaProxy === false
           ? `    proxy:     none, private (${

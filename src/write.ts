@@ -1,5 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  fchmodSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import {
@@ -60,22 +68,49 @@ export interface WritePlan {
 
 /** Secret names the service schema accepts (`secrets.required`). */
 const ENV_NAME = /^[A-Z_][A-Z0-9_]*$/;
-/** Names that may hold a credential whatever their value looks like; these always stay secrets. */
+/** Names that may hold a credential when their value is not already a literal in the Compose file. */
 const CREDENTIAL_NAME =
   /PASS|SECRET|TOKEN|KEY|PRIVATE|CREDENTIAL|AUTH|HMAC|SALT|CERT|SESSION|COOKIE/i;
 
-/**
- * Whether a literal value may hold a credential although its name does not say so: a URL or `user:pass@host` with a
- * user or password, a query parameter named like a credential, a PEM block, a long random-looking token, or a value
- * that says it is one (SECRET, TOKEN, PASSWORD).
- */
+/** A Compose `$VAR` or `${VAR}` reference with no default, which a fresh clone must supply. */
+const BARE_COMPOSE_REFERENCE = /^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))$/;
+
+interface ComposeReference {
+  name: string;
+  hasDefault: boolean;
+}
+
+/** Every variable a Compose env value references, nested defaults included; escaped `$$` text is skipped. */
+function composeReferences(value: string): ComposeReference[] {
+  const references: ComposeReference[] = [];
+  for (let i = 0; i < value.length; i++) {
+    if (value[i] !== "$") continue;
+    if (value[i + 1] === "$") {
+      i++;
+      continue;
+    }
+    const braced = value[i + 1] === "{";
+    const start = braced ? i + 2 : i + 1;
+    const name = /^[A-Za-z_][A-Za-z0-9_]*/.exec(value.slice(start))?.[0];
+    if (!name) continue;
+    const afterName = value.slice(start + name.length);
+    references.push({ name, hasDefault: braced && /^:?-/.test(afterName) });
+  }
+  return references;
+}
+
+/** Every variable name a Compose env value references, nested defaults included. */
+function composeReferenceNames(value: string): string[] {
+  return composeReferences(value).map((reference) => reference.name);
+}
+
 /** Query parameters that carry a credential (`?token=`, `?api_key=`, `&sig=`); `authSource` and the like do not. */
 const CREDENTIAL_QUERY =
   /token|secret|pass(word|wd)?$|api[_-]?key|^key$|^sig(nature)?$|access[_-]?key/i;
 
-function looksSecret(value: string): boolean {
+/** Whether a value has the shape or entropy of a real credential, even when it never says so. */
+function hasSecretShape(value: string): boolean {
   if (/^[^\s:@/]+:[^\s@/]+@/.test(value) || value.includes("-----BEGIN")) return true;
-  if (/SECRET|TOKEN|PASSWORD|PASSWD/i.test(value)) return true;
   if (/^[A-Za-z0-9+/_=.-]{32,}$/.test(value) && /[0-9]/.test(value) && /[A-Za-z]/.test(value))
     return true;
   if (!value.includes("://")) return false;
@@ -88,6 +123,25 @@ function looksSecret(value: string): boolean {
   } catch {
     return /:\/\/[^/\s]*@/.test(value);
   }
+}
+
+function looksSecret(value: string): boolean {
+  return hasSecretShape(value) || /SECRET|TOKEN|PASSWORD|PASSWD/i.test(value);
+}
+
+/** Sample values Compose files commit for local dev; copying them protects nothing and keeps a fresh clone working. */
+const PLACEHOLDER_CREDENTIAL =
+  /^(?:pass(?:word|wd)?|secret|changeme|example|postgres|mysql|mariadb|root|admin|guest|test|dev)$/i;
+
+function looksLikeChosenCredential(value: string): boolean {
+  if (hasSecretShape(value)) return true;
+  if (PLACEHOLDER_CREDENTIAL.test(value)) return false;
+  if (looksSecret(value)) return true;
+  if (value.length < 6 || /\s/.test(value) || value.includes("://")) return false;
+  return (
+    (/^[A-Za-z0-9+/_=.-]+$/.test(value) && /[0-9]/.test(value) && /[A-Za-z]/.test(value)) ||
+    /[!#$%&*^~?@]/.test(value)
+  );
 }
 
 /** `POSTGRES_PASSWORD_FILE=/run/secrets/pg`: the path of a mounted secret file, which is not a secret itself. */
@@ -110,6 +164,21 @@ function envLine(key: string, value: string): string {
   return /^[A-Za-z0-9_./:@+-]*$/.test(value)
     ? `${key}=${value}`
     : `${key}=${JSON.stringify(value)}`;
+}
+
+/**
+ * Why a Compose name had to change to its Flisk resource name. A name that is already
+ * lowercase kebab-case (`a`, `z`) was not renamed for its casing: the service schema
+ * requires 2 to 64 characters and a leading letter, and the reason must name the rule
+ * that actually fired (flisk-sh/flisk-cli#598).
+ */
+function renameReason(originalName: string): string {
+  if (!validateName("Resource name", originalName).valid)
+    return "Compose names must be lowercase kebab-case";
+  if (!/^[a-z]/.test(originalName)) return "Flisk resource names must start with a letter";
+  if (originalName.length < 2) return "Flisk service names are at least 2 characters";
+  if (originalName.length > 64) return "Flisk service names are at most 64 characters";
+  return "Compose names must be lowercase kebab-case";
 }
 
 function existingPort(path: string): number | undefined {
@@ -183,6 +252,14 @@ export function planWrites(plan: ImportPlan, force: boolean): WritePlan {
     return !reason;
   });
   const names = new Set(accepted.map((s) => s.name));
+  // Compose interpolation reads the project environment before any container environment exists.
+  // Reserve those names across the whole plan before copying secret-shaped container literals into it.
+  const projectEnvReferences = new Set(
+    accepted.flatMap((service) =>
+      Object.values(service.envRefs).flatMap((reference) => composeReferenceNames(reference)),
+    ),
+  );
+  const containerEnvLiteralNames = new Set(accepted.flatMap((service) => Object.keys(service.env)));
 
   for (const service of accepted) {
     const path = resolve(servicesDir, stack, service.name, "service.json");
@@ -190,9 +267,7 @@ export function planWrites(plan: ImportPlan, force: boolean): WritePlan {
     const status: WriteStatus = !exists ? "create" : force ? "overwrite" : "exists";
     const notes: string[] = [];
     if (service.originalName && service.originalName !== service.name)
-      notes.push(
-        `renamed from "${service.originalName}" (Compose names must be lowercase kebab-case)`,
-      );
+      notes.push(`renamed from "${service.originalName}" (${renameReason(service.originalName)})`);
 
     // A file this run replaces does not count against itself; a kept one keeps its port.
     if (status === "overwrite") used.delete(path);
@@ -259,49 +334,91 @@ export function planWrites(plan: ImportPlan, force: boolean): WritePlan {
       notes.push(
         `healthCheck.command ${JSON.stringify(healthCheck.command)} is kept as Compose wrote it; Flisk probes with it instead of ${healthCheckPath}`,
       );
-    // What goes into the committed service.json `env` (Flisk 1.4.24): a pure Compose expression (`${X}`, `${X:-default}`,
-    // `${A:-${B:-file}}`) as it is, whatever its name, since its default is already committed in the Compose file; and
-    // a literal whose name does not look like a credential and whose value does not hold one. Every other name is a
-    // secret: Flisk injects it from the gitignored .env, which gets the literal value.
+    // What goes into the committed service.json `env` (Flisk 1.4.24): a literal already written in the Compose file,
+    // unless that value itself has the shape or entropy of a real credential, says so, or looks like a chosen
+    // password outside the local-development placeholder list. Moving a plain literal to a gitignored file would not
+    // protect it, since docker-compose.yml already commits it; it would only break a fresh clone. A credential-named
+    // bare `${VAR}` has no value in the Compose file, so it stays a required secret. Every other secret-looking name
+    // is injected from the gitignored .env, which gets a literal secret-looking value.
     const validNames = service.envKeys.filter((key) => ENV_NAME.test(key));
     const env: Record<string, string> = {};
+    const requiredReferences = new Set<string>();
     for (const key of validNames) {
       const literal = service.env[key];
       const reference = service.envRefs[key];
       if (literal === undefined && reference !== undefined) {
-        // A pure expression is committed whatever its name; one mixed with literal text only when that text, with
-        // the expressions taken out, could not be a credential (`mongodb://${USER}:${PASSWORD:-x}@db/app` can).
+        // A pure expression is committed unless a credential-named key reads a bare `${VAR}`: that value is not
+        // in the Compose file, so the service must require it. An alias keeps the expression so the container key
+        // is filled from the referenced variable. A mixed expression is committed only when the literal text left
+        // after taking the expressions out could not be a credential (`mongodb://${USER}:${PASSWORD:-x}@db/app` can).
         const text = composeTemplateText(reference) ?? "";
-        if (isComposeExpression(reference) || (!CREDENTIAL_NAME.test(key) && !looksSecret(text)))
+        const bareReferenceMatch = BARE_COMPOSE_REFERENCE.exec(reference);
+        const bareReference = bareReferenceMatch?.[1] ?? bareReferenceMatch?.[2];
+        const missingSecret = CREDENTIAL_NAME.test(key) && bareReference !== undefined;
+        if (missingSecret && bareReference !== key) {
+          env[key] = reference;
+          if (ENV_NAME.test(bareReference as string))
+            requiredReferences.add(bareReference as string);
+          else
+            notes.push(
+              `referenced environment name ${bareReference} cannot be required as a secret (Flisk accepts A-Z, 0-9 and _); the env mapping is kept`,
+            );
+        } else if (
+          !missingSecret &&
+          (isComposeExpression(reference) || (!CREDENTIAL_NAME.test(key) && !looksSecret(text)))
+        )
           env[key] = reference;
       } else if (literal !== undefined && isSecretFilePath(key, literal)) env[key] = literal;
-      else if (literal !== undefined && !CREDENTIAL_NAME.test(key) && !looksSecret(literal))
+      else if (
+        literal !== undefined &&
+        !(CREDENTIAL_NAME.test(key) ? looksLikeChosenCredential(literal) : looksSecret(literal))
+      )
         env[key] = literal;
     }
     const referenced = [
       ...new Set(
         Object.values(env).flatMap((value) =>
-          [...value.matchAll(/\$\{([A-Za-z_][A-Za-z0-9_]*)(:?-)?/g)]
-            .filter((m) => !m[2])
-            .map((m) => m[1] as string),
+          composeReferences(value)
+            .filter((reference) => !reference.hasDefault)
+            .map((reference) => reference.name),
         ),
       ),
-    ].filter((name) => !envKept.has(name) && !(name in envAdd));
+    ].filter((name) => !requiredReferences.has(name) && !envKept.has(name) && !(name in envAdd));
     if (referenced.length)
       notes.push(`env reads ${referenced.join(", ")} from the project .env; add them there`);
-    const secretNames = validNames.filter((key) => !(key in env));
+    const secretNames = [
+      ...new Set([...validNames.filter((key) => !(key in env)), ...requiredReferences]),
+    ];
     const skippedNames = service.envKeys.filter((key) => !ENV_NAME.test(key));
     if (skippedNames.length)
       notes.push(
         `environment names not written (Flisk accepts A-Z, 0-9 and _): ${skippedNames.join(", ")}`,
       );
     const missing: string[] = [];
+    const blocked: string[] = [];
+    const containerValues: string[] = [];
     for (const key of secretNames) {
-      const value = service.env[key];
       if (envKept.has(key) || key in envAdd) continue;
-      if (value === undefined) missing.push(key);
-      else envAdd[key] = value;
+      const literal = service.env[key];
+      if (projectEnvReferences.has(key) && !(key in env) && literal !== undefined) {
+        blocked.push(key);
+        continue;
+      }
+      const value = projectEnvReferences.has(key) ? undefined : literal;
+      if (value === undefined) {
+        if (projectEnvReferences.has(key) && containerEnvLiteralNames.has(key))
+          containerValues.push(key);
+        else missing.push(key);
+      } else envAdd[key] = value;
     }
+    if (blocked.length)
+      notes.push(
+        `container literal not copied for ${blocked.join(", ")}: Compose interpolation reads the project .env, not container environment; add the project value there`,
+      );
+    for (const key of containerValues)
+      notes.push(
+        `Compose interpolation cannot read the container environment value for ${key}; add the project value to the project .env`,
+      );
     if (missing.length)
       notes.push(
         `no literal value in docker-compose.yml for ${missing.join(", ")}; add it to the project .env`,
@@ -403,7 +520,7 @@ export function planWrites(plan: ImportPlan, force: boolean): WritePlan {
       const fromProject = relative(projectRoot, absolute).split("\\").join("/");
       if (fromProject === ".." || fromProject.startsWith("../")) {
         notes.push(
-          `volume ${volume.source}:${volume.target} not written: it is outside the project`,
+          `volume ${volume.source}:${volume.target} not written: it is outside the project (source mount and live reload dropped)`,
         );
         return [];
       }
@@ -432,6 +549,7 @@ export function planWrites(plan: ImportPlan, force: boolean): WritePlan {
         notes.push(`env_file ${file} not written: it is outside the project`);
         return [];
       }
+      if (!existsSync(absolute)) notes.push(`env_file ${file} not found in the project`);
       return [relative(serviceDir, absolute).split("\\").join("/")];
     });
     // File-backed secrets (secrets.files) and configs (flisk#3059)
@@ -553,11 +671,25 @@ export function applyWrites(writes: WritePlan): WriteItem[] {
     const existing = existsSync(writes.env.path) ? readFileSync(writes.env.path, "utf8") : "";
     const lines = keys.map((key) => envLine(key, writes.env.add[key] as string));
     const block = `${existing && !existing.endsWith("\n") ? "\n" : ""}# From docker-compose.yml (flisk import)\n${lines.join("\n")}\n`;
-    writeFileSync(writes.env.path, existing + block);
-    mkdirSync(dirname(writes.env.path), { recursive: true });
+    appendPrivate(writes.env.path, block);
     if (writes.env.gitignore) ensureGitignored(writes.projectRoot, writes.env.gitignore);
   }
   return written;
+}
+
+/**
+ * Appends to a file that holds secrets, leaving it 0600 on POSIX. A new file is created with that mode and an existing
+ * one is tightened first, both before anything is written. Windows has no such permission bits.
+ */
+function appendPrivate(path: string, text: string): void {
+  mkdirSync(dirname(path), { recursive: true });
+  const fd = openSync(path, "a", 0o600);
+  try {
+    fchmodSync(fd, 0o600);
+    writeFileSync(fd, text);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export function manifestRelPath(plan: ImportPlan, item: WriteItem): string {
