@@ -80,6 +80,11 @@ const NON_HTTP_IMAGE = new RegExp(
   "i",
 );
 
+/** Mail catchers: their web page listens on 8025, next to SMTP on 1025. */
+const MAIL_CATCHER_IMAGE = /(^|\/)(mailpit|mailhog)(:|@|$)/i;
+const MAIL_CATCHER_WEB_PORT = 8025;
+const MAIL_CATCHER_SMTP_PORT = 1025;
+
 export function isNonHttpImage(image: string): boolean {
   return NON_HTTP_IMAGE.test(image);
 }
@@ -1285,8 +1290,15 @@ registerDetector({
         });
       }
       const httpPorts = ports.filter((port) => port <= 5999 && !NON_HTTP_PORTS.has(port));
+      const mailCatcher = typeof raw.image === "string" && MAIL_CATCHER_IMAGE.test(raw.image);
       const selectedPort =
-        httpPorts.length === 1 ? httpPorts[0] : ports.length === 1 ? ports[0] : undefined;
+        mailCatcher && ports.includes(MAIL_CATCHER_WEB_PORT)
+          ? MAIL_CATCHER_WEB_PORT
+          : httpPorts.length === 1
+            ? httpPorts[0]
+            : ports.length === 1
+              ? ports[0]
+              : undefined;
       if (ports.length > 1 && selectedPort === undefined) {
         skips.push({
           ...base,
@@ -1399,11 +1411,14 @@ registerDetector({
         });
       }
       // Any single published port that is not a known database/broker port is treated as HTTP,
-      // including 8000 and 8080. A service whose image primarily serves another protocol, or one
-      // with no published port, stays private.
+      // including 8000 and 8080, except a mail catcher's SMTP port. A service whose image primarily
+      // serves another protocol, or one with no published port, stays private.
       const nonHttpImage = typeof raw.image === "string" && isNonHttpImage(raw.image);
       const exposeViaProxy =
-        selectedPort !== undefined && !NON_HTTP_PORTS.has(selectedPort) && !nonHttpImage;
+        selectedPort !== undefined &&
+        !NON_HTTP_PORTS.has(selectedPort) &&
+        !nonHttpImage &&
+        !(mailCatcher && selectedPort === MAIL_CATCHER_SMTP_PORT);
       // Every published port stays published on the same host address (service.json extraPorts). The routed port too,
       // when Compose gives it a host side ("${APP_PORT:-8000}:8000"), so the app is still reachable without Traefik
       // (and in an exported docker-compose.yml); a bare routed "8000" is reached through Traefik only.

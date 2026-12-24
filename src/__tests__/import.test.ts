@@ -733,12 +733,47 @@ describe("health path for non-HTTP services", () => {
     const dbBlock = serviceBlock("db");
     expect(mailBlock).toContain("proxy:     routed through Traefik");
     expect(dbBlock).toContain("proxy:     none, private");
+    expect(dbBlock).toContain("5433: not routed as HTTP");
     for (const block of [mailBlock, dbBlock]) {
       expect(
         block.includes("proxy:     routed through Traefik") &&
           block.includes("the service does not serve HTTP"),
       ).toBe(false);
     }
+  });
+
+  it.each([
+    ["axllent/mailpit:v1", [1025, 8025]],
+    ["mailhog/mailhog", [1025, 8025]],
+    ["axllent/mailpit", [1025, 1110, 8025]],
+  ])("routes the web page of %s, not its mail ports, with ports %j", (image, ports) => {
+    tree({
+      "docker-compose.yml": [
+        "services:",
+        "  mail:",
+        `    image: ${image}`,
+        `    ports: ${JSON.stringify(ports.map((port) => `${port}:${port}`))}`,
+      ].join("\n"),
+    });
+    const manifest = planWrites(buildPlan(root), false).items[0]?.manifest;
+    expect(manifest).toMatchObject({
+      port: 8025,
+      healthCheckPath: "/",
+      extraPorts: ports.map((port) => ({ port, publish: `${port}` })),
+    });
+    expect(manifest).not.toHaveProperty("exposeViaProxy");
+  });
+
+  it("keeps a Mailpit that publishes only its SMTP port private, without a health path", () => {
+    tree({
+      "docker-compose.yml":
+        "services:\n  mail:\n    image: axllent/mailpit\n    ports: ['1025:1025']\n",
+    });
+    const plan = buildPlan(root);
+    const writes = planWrites(plan, false);
+    expect(writes.items[0]?.manifest).toMatchObject({ port: 1025, exposeViaProxy: false });
+    expect(writes.items[0]?.manifest).not.toHaveProperty("healthCheckPath");
+    expect(formatPlan(plan, writes)).toContain("private (1025: not routed as HTTP)");
   });
 });
 
