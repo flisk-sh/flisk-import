@@ -775,6 +775,33 @@ describe("health path for non-HTTP services", () => {
     expect(writes.items[0]?.manifest).not.toHaveProperty("healthCheckPath");
     expect(formatPlan(plan, writes)).toContain("private (1025: not routed as HTTP)");
   });
+
+  it.each([
+    ["axllent/mailpit", [1025, 8080], 1025],
+    ["postgres", [5433, 8008], 5433],
+  ])("does not claim a route for the private %s with ports %j", (image, ports, port) => {
+    tree({
+      "docker-compose.yml": [
+        "services:",
+        "  app:",
+        `    image: ${image}`,
+        `    ports: ${JSON.stringify(ports.map((p) => `${p}:${p}`))}`,
+      ].join("\n"),
+    });
+    const plan = buildPlan(root);
+    const writes = planWrites(plan, false);
+    expect(writes.items[0]?.manifest).toMatchObject({
+      port,
+      exposeViaProxy: false,
+      extraPorts: ports.map((p) => ({ port: p, publish: `${p}` })),
+    });
+    const output = formatPlan(plan, writes);
+    expect(output).toContain(`private (${port}: not routed as HTTP)`);
+    expect(output).toContain(
+      `lists several ports (${ports.join(", ")}); it stays private, so none is routed`,
+    );
+    expect(output).not.toContain("Flisk routes only");
+  });
 });
 
 describe("service names that normalise to the same value", () => {

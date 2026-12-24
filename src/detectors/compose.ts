@@ -1299,10 +1299,24 @@ registerDetector({
             : ports.length === 1
               ? ports[0]
               : undefined;
+      // Any single published port that is not a known database/broker port is treated as HTTP,
+      // including 8000 and 8080, except a mail catcher's SMTP port. A service whose image primarily
+      // serves another protocol, or one with no published port, stays private.
+      const nonHttpImage = typeof raw.image === "string" && isNonHttpImage(raw.image);
+      const exposeViaProxy =
+        selectedPort !== undefined &&
+        !NON_HTTP_PORTS.has(selectedPort) &&
+        !nonHttpImage &&
+        !(mailCatcher && selectedPort === MAIL_CATCHER_SMTP_PORT);
       if (ports.length > 1 && selectedPort === undefined) {
         skips.push({
           ...base,
           reason: `service "${name}" lists several ports (${ports.join(", ")}); no single HTTP container port could be identified, so none is routed (all stay published, as extraPorts)`,
+        });
+      } else if (ports.length > 1 && !exposeViaProxy) {
+        skips.push({
+          ...base,
+          reason: `service "${name}" lists several ports (${ports.join(", ")}); it stays private, so none is routed (all stay published, as extraPorts)`,
         });
       } else if (ports.length > 1) {
         skips.push({
@@ -1410,15 +1424,6 @@ registerDetector({
           reason: `service "${name}" ${key} ${JSON.stringify(raw[key])} has values Flisk does not accept; not used`,
         });
       }
-      // Any single published port that is not a known database/broker port is treated as HTTP,
-      // including 8000 and 8080, except a mail catcher's SMTP port. A service whose image primarily
-      // serves another protocol, or one with no published port, stays private.
-      const nonHttpImage = typeof raw.image === "string" && isNonHttpImage(raw.image);
-      const exposeViaProxy =
-        selectedPort !== undefined &&
-        !NON_HTTP_PORTS.has(selectedPort) &&
-        !nonHttpImage &&
-        !(mailCatcher && selectedPort === MAIL_CATCHER_SMTP_PORT);
       // Every published port stays published on the same host address (service.json extraPorts). The routed port too,
       // when Compose gives it a host side ("${APP_PORT:-8000}:8000"), so the app is still reachable without Traefik
       // (and in an exported docker-compose.yml); a bare routed "8000" is reached through Traefik only.
