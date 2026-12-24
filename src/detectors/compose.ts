@@ -237,7 +237,12 @@ function networkAliasesOf(value: unknown): { kept: string[]; bad: unknown[] } {
     }
   }
   // Sorted, so the YAML reader and docker compose config (which sorts networks) give the same list.
-  return { kept: [...new Set(kept)].sort(), bad };
+  return {
+    kept: [...new Set(kept)].sort((a, b) =>
+      String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0,
+    ),
+    bad,
+  };
 }
 
 /** stop_grace_period, network aliases, extra_hosts and ulimits, and a line for each value that is not carried over. */
