@@ -181,8 +181,8 @@ volumes:
         db  (service)
           from:      docker-compose.yml [compose]
           image:     postgres:16
-          port:      5432 (from Compose)
-          proxy:     none, private (5432 is a database or broker port)
+          port:      5432 (image default)
+          proxy:     none, private (no single published port)
           volumes:   db-data:/var/lib/postgresql/data (named, docker name shop_db-data)
           healthcheck: ["pg_isready","-U","app"] (interval 2s, timeout 5s, retries 30)
           env:       POSTGRES_USER (committed params: POSTGRES_USER)

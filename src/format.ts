@@ -79,7 +79,6 @@ function healthCheckText(healthCheck: HealthCheck): string {
   return `${JSON.stringify(healthCheck.command ?? [])}${timing.length ? ` (${timing.join(", ")})` : ""}`;
 }
 
-/** The printed plan: what was found, where it came from, what conflicts, what was not translated. */
 /** Where a service's port came from, as the plan states it. */
 function portOrigin(service: MergedService, port: unknown): string {
   if (port === service.port) return service.portFromImage ? "(image default)" : "(from Compose)";
@@ -88,6 +87,7 @@ function portOrigin(service: MergedService, port: unknown): string {
     : "(assigned)";
 }
 
+/** The printed plan: what was found, where it came from, what conflicts, what was not translated. */
 export function formatPlan(plan: ImportPlan, writes: WritePlan): string {
   const out: string[] = [];
   const jobs = plan.services.filter((s) => s.kind === "job").length;
