@@ -96,7 +96,9 @@ function fitResourceName(base: string, suffix = ""): string {
  * `db` and `db-svc` both normalise to `db-svc`).
  */
 export function assignResourceNames(rawNames: string[]): Map<string, string> {
-  const unique = [...new Set(rawNames)].sort();
+  const unique = [...new Set(rawNames)].sort((a, b) =>
+    String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0,
+  );
   const claimed = new Set<string>();
   const out = new Map<string, string>();
   const claim = (raw: string) => {
@@ -160,10 +162,14 @@ function mergeGroup(
     ...(originalName ? { originalName } : {}),
     dir,
     kind: (ordered[0] as Candidate).kind,
-    envKeys: [...new Set(ordered.flatMap((c) => c.envKeys ?? []))].sort(),
+    envKeys: [...new Set(ordered.flatMap((c) => c.envKeys ?? []))].sort((a, b) =>
+      String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0,
+    ),
     env: Object.assign({}, ...[...ordered].reverse().map((c) => c.env ?? {})),
     envRefs: Object.assign({}, ...[...ordered].reverse().map((c) => c.envRefs ?? {})),
-    dependsOn: [...new Set(ordered.flatMap((c) => (c.dependsOn ?? []).map(resolve)))].sort(),
+    dependsOn: [...new Set(ordered.flatMap((c) => (c.dependsOn ?? []).map(resolve)))].sort(
+      (a, b) => (String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0),
+    ),
     exposeViaProxy: ordered.find((c) => c.exposeViaProxy !== undefined)?.exposeViaProxy,
     // Only Compose states these, so the first source that has one wins.
     ...firstOf(ordered, "container"),
