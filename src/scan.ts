@@ -136,5 +136,8 @@ export function scanTree(
   }
   if (depthCapped) notes.push(`directories deeper than ${limits.depth} levels were not scanned`);
   if (fileCapped) notes.push(`stopped after ${limits.files} files; later files were not scanned`);
-  return { files: files.sort(), notes };
+  return {
+    files: files.sort((a, b) => (String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0)),
+    notes,
+  };
 }
