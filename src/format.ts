@@ -124,7 +124,7 @@ export function formatPlan(plan: ImportPlan, writes: WritePlan): string {
           ? `    proxy:     none, private (${
               service.port === undefined || service.portFromImage
                 ? "no single published port"
-                : `${service.port} is a database or broker port`
+                : `${service.port}: not routed as HTTP`
             })`
           : "    proxy:     routed through Traefik",
       );
