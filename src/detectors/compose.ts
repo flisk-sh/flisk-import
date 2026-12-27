@@ -4,6 +4,7 @@ import { relative, resolve as resolvePath } from "node:path";
 import { basename, dirname, isAbsolute, join, normalize } from "node:path/posix";
 import { isAlias, isMap, type Node, parseDocument, visit } from "yaml";
 import { ImportError } from "../errors.js";
+import { resolveExtends } from "../extends.js";
 import {
   findProjectBoundary,
   HEALTH_CHECK_PATH_PATTERN,
@@ -13,6 +14,14 @@ import {
   parseComposeMode,
   safeCanonicalPath,
 } from "../flisk.js";
+import {
+  type ComposeVars,
+  interpolate,
+  plainImage,
+  readComposeVars,
+  splitColons,
+  variableNames,
+} from "../interpolate.js";
 import { registerDetector } from "../registry.js";
 import type {
   Candidate,
@@ -30,9 +39,27 @@ import type {
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
 
-/** A short-syntax mapping whose container side is `${VAR:-3000}` or `${VAR-3000}`, with that side replaced by its default. */
-function withDefaultContainerPort(mapping: string): string {
-  return mapping.replace(/\$\{\w+:?-(\d+)\}$/, "$1");
+/**
+ * A `ports:` entry with its container side settled, because service.json `port` is a number. The host side keeps its
+ * variable when Flisk can publish it that way. An entry whose variables have neither a value nor a default stays as it is.
+ */
+function readablePort(entry: unknown, vars: ComposeVars): unknown {
+  if (isObj(entry)) {
+    const target = typeof entry.target === "string" ? interpolate(entry.target, vars) : undefined;
+    return target && /^\d+$/.test(target) ? { ...entry, target: Number(target) } : entry;
+  }
+  if (typeof entry !== "string" || !entry.includes("$")) return entry;
+  const protocol = /\/(?:tcp|udp)$/.exec(entry)?.[0] ?? "";
+  const sides = splitColons(entry.slice(0, entry.length - protocol.length));
+  const container = interpolate(sides.pop() as string, vars);
+  if (container && /^\d+(?:-\d+)?$/.test(container)) {
+    let host = sides.join(":");
+    if (host.includes("$") && !PUBLISH.test(host)) host = interpolate(host, vars) ?? host;
+    return `${host ? `${host}:` : ""}${container}${protocol}`;
+  }
+  // `${HOST_PORT:-127.0.0.1:3001:3001}`: one variable holds the whole mapping.
+  const whole = interpolate(entry, vars);
+  return whole && /^[0-9.:-]+(?:\/(?:tcp|udp))?$/.test(whole) ? whole : entry;
 }
 
 /** Container-side port of one `ports:` entry, in short or long syntax. */
@@ -40,10 +67,7 @@ function containerPort(entry: unknown): number | undefined {
   if (typeof entry === "number") return entry;
   if (isObj(entry)) return typeof entry.target === "number" ? entry.target : undefined;
   if (typeof entry !== "string") return undefined;
-  const last =
-    withDefaultContainerPort(entry.split("/")[0] ?? "")
-      .split(":")
-      .pop() ?? "";
+  const last = (entry.split("/")[0] ?? "").split(":").pop() ?? "";
   const first = last.split("-")[0] ?? "";
   return /^\d+$/.test(first) ? Number.parseInt(first, 10) : undefined;
 }
@@ -79,6 +103,58 @@ const NON_HTTP_IMAGE = new RegExp(
   `(^|/)(${NON_HTTP_SERVICES.flatMap((s) => s.images ?? []).join("|")})(:|@|$)`,
   "i",
 );
+
+/**
+ * Ports that are never the page a person opens: TLS twins of a plain port, and the binary, cluster or debug port that
+ * a service publishes next to its HTTP one.
+ */
+const SECONDARY_PORTS = new Set([
+  443, // HTTPS next to 80; Traefik terminates TLS itself
+  8443,
+  9443,
+  1025, // SMTP of a mail catcher
+  2379, // etcd
+  2380,
+  4317, // OTLP over gRPC, next to 4318
+  6334, // Qdrant gRPC
+  7687, // Neo4j Bolt
+  9229, // Node.js debugger
+  9300, // Elasticsearch cluster traffic
+  19530, // Milvus gRPC
+  24678, // Vite's hot reload socket
+  35729, // LiveReload
+]);
+
+/** The web page of an image that also serves an API or another protocol, by the last path segment of its name. */
+const WEB_PAGE_PORTS: Record<string, number> = {
+  minio: 9001,
+  neo4j: 7474,
+  qdrant: 6333,
+  // Its dashboard; the entry points on 80 answer 404 to a host they have no route for.
+  traefik: 8080,
+};
+
+/** A mail catcher's page; without it, SMTP is preferred so that nothing is routed. */
+function mailCatcherPortOf(ports: number[]) {
+  if (ports.includes(MAIL_CATCHER_WEB_PORT)) return MAIL_CATCHER_WEB_PORT;
+  if (ports.includes(MAIL_CATCHER_SMTP_PORT)) return MAIL_CATCHER_SMTP_PORT;
+  return ports.length === 1 ? ports[0] : undefined;
+}
+
+/** The one published port a person would open in a browser; undefined when the file does not make it clear. */
+function webPortOf(ports: number[], image: unknown, healthPort: number | undefined) {
+  if (ports.length === 1) return ports[0];
+  const web = ports.filter((port) => !NON_HTTP_PORTS.has(port) && !SECONDARY_PORTS.has(port));
+  if (web.length === 1) return web[0];
+  const name = typeof image === "string" ? imageBaseName(image) : "";
+  const known = Object.hasOwn(WEB_PAGE_PORTS, name) ? WEB_PAGE_PORTS[name] : undefined;
+  if (known !== undefined && web.includes(known)) return known;
+  if (healthPort !== undefined && web.includes(healthPort)) return healthPort;
+  // The usual application range, then plain HTTP: 3000 next to a dashboard on 8080, 80 next to Vite's 5173.
+  const inAppRange = web.filter((port) => port <= 5999);
+  if (inAppRange.length === 1) return inAppRange[0];
+  return web.includes(80) ? 80 : undefined;
+}
 
 /** Mail catchers: their web page listens on 8025, next to SMTP on 1025. */
 const MAIL_CATCHER_IMAGE = /(^|\/)(mailpit|mailhog)(:|@|$)/i;
@@ -119,8 +195,13 @@ const WELL_KNOWN_IMAGE_PORTS: Record<string, number> = {
   mailpit: 1025,
 };
 
+/** `minio` for `docker.io/minio/minio:latest`. */
+function imageBaseName(image: string): string {
+  return image.split("@")[0]?.split(":")[0]?.split("/").pop() ?? "";
+}
+
 function defaultPortOfImage(image: string): number | undefined {
-  const name = image.split("@")[0]?.split(":")[0]?.split("/").pop() ?? "";
+  const name = imageBaseName(image);
   return Object.hasOwn(WELL_KNOWN_IMAGE_PORTS, name) ? WELL_KNOWN_IMAGE_PORTS[name] : undefined;
 }
 
@@ -166,6 +247,12 @@ const TRANSLATED_KEYS = new Set([
   "expose",
   // Flisk names every container itself; the plan says so.
   "container_name",
+  // Startup order and extra names, both kept (dependsOn, networkAliases).
+  "links",
+  "cpus",
+  "mem_limit",
+  "gpus",
+  "ipc",
 ]);
 
 const CAPABILITY = /^[A-Z_]+$/;
@@ -356,6 +443,27 @@ function containerOf(raw: Obj): { container?: ContainerOptions; dropped: string[
  */
 const PUBLISH = /^(?:[0-9.:]|\$\{[A-Za-z_][A-Za-z0-9_]*:?-[0-9.:]+\})+$/;
 
+/** `8000` or `127.0.0.1:8000` with a real port number: what Flisk can publish once defaults are filled in. */
+function isMapping(value: string | undefined): boolean {
+  const port = Number(/^(?:\d{1,3}(?:\.\d{1,3}){3}:)?(\d{1,5})$/.exec(value ?? "")?.[1]);
+  // No value at all means every variable lacks a default; Compose decides then.
+  return value === undefined || (port >= 1 && port <= 65535);
+}
+
+/** Drops an entry with no host side (an IPv6 address Flisk cannot name, say) for a port another entry publishes. */
+function withoutRepeats(ports: ExtraPort[]): ExtraPort[] {
+  const key = (p: ExtraPort) => `${p.port}/${p.protocol ?? "tcp"}`;
+  const bare = (p: ExtraPort) => !p.publish && !p.bind && !p.hostPort;
+  const named = new Set(ports.filter((p) => !bare(p)).map(key));
+  const seen = new Set<string>();
+  return ports.filter((p) => {
+    if (!bare(p)) return true;
+    if (named.has(key(p)) || seen.has(key(p))) return false;
+    seen.add(key(p));
+    return true;
+  });
+}
+
 /** The host address and port of a published port. Compose publishes on every interface unless an address is given. */
 function hostSideOf(port: number, hostIp: string | undefined, hostPort: string | undefined) {
   const hostNumber = hostPort && /^\d+$/.test(hostPort) ? Number.parseInt(hostPort, 10) : undefined;
@@ -365,7 +473,7 @@ function hostSideOf(port: number, hostIp: string | undefined, hostPort: string |
       : {};
   if (hostPort?.includes("${")) {
     const publish = hostIp ? `${hostIp}:${hostPort}` : hostPort;
-    return PUBLISH.test(publish) ? { publish } : undefined;
+    return PUBLISH.test(publish) && isMapping(interpolate(publish, {})) ? { publish } : undefined;
   }
   if (hostIp === undefined || hostIp === "") {
     // A bare container port ("3000") gets a random host port from Compose; Flisk keeps it on 127.0.0.1.
@@ -441,7 +549,7 @@ function publishedPort(entry: unknown): ExtraPort | undefined {
     const [mapping, proto] = entry.split("/");
     if (proto === "udp") protocol = "udp";
     // [HOST_IP:][HOST_PORT:]CONTAINER_PORT, where the host side may hold ${VAR:-default}, which has colons of its own.
-    const match = withDefaultContainerPort(mapping ?? "").match(/^(?:(.*):)?([^:]+)$/);
+    const match = (mapping ?? "").match(/^(?:(.*):)?([^:]+)$/);
     const host = match?.[1];
     if (host === undefined) hostSide = hostSideOf(port, undefined, undefined);
     else if (host.includes("${")) hostSide = hostSideOf(port, undefined, host);
@@ -469,22 +577,72 @@ function volumeText(entry: unknown): unknown {
   return `${source}${entry.target}${entry.read_only === true ? ":ro" : ""}`;
 }
 
-/** One `volumes:` entry. Bind sources are resolved against the Compose file's directory. */
-function volumeOf(entry: unknown, composeDir: string): VolumeMount | undefined {
+/** Mount options that change nothing on this host: Docker Desktop's consistency hints, and `rw`, the default. */
+const NO_EFFECT_OPTIONS = new Set(["rw", "cached", "delegated", "consistent"]);
+
+/** A bind source that stays inside the project: `./x`, resolved against the Compose file's folder. */
+function insideProject(source: string, composeDir: string): string | undefined {
+  if (isAbsolute(source) || !HOST_PATH.test(source)) return undefined;
+  const resolved = normalize(join(composeDir, source));
+  return resolved === ".." || resolved.startsWith("../") ? undefined : resolved;
+}
+
+/**
+ * The bind sources service.json takes with their variable kept: `${NAME}`, `${NAME:-./path}` and `${NAME-./path}`, each
+ * with an optional `/sub/path`.
+ */
+function envSource(source: string, composeDir: string, vars: ComposeVars) {
+  const match = source.match(
+    /^\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?-)(\.{1,2}(?:\/[A-Za-z0-9_.-]+)*\/?))?\}((?:\/[A-Za-z0-9_.-]+)*)\/?$/,
+  );
+  if (!match) return undefined;
+  const [, name, op = "", fallback, suffix = ""] = match as unknown as string[];
+  if (suffix.split("/").some((part) => part === "." || part === "..")) return undefined;
+  if (fallback === undefined) {
+    // A bare variable must hold an absolute path for Flisk. HOME is always outside the project, and a relative value
+    // in .env is read now instead.
+    const value = vars[name as string];
+    if (name === "HOME" || name === "PWD" || (value !== undefined && !isAbsolute(value)))
+      return undefined;
+    return { resolved: "", fromEnv: { name: name as string, op: "" as const, suffix } };
+  }
+  const resolved = insideProject(fallback, composeDir);
+  if (resolved === undefined) return undefined;
+  return {
+    resolved,
+    fromEnv: { name: name as string, op: op as ":-" | "-", ...(suffix ? { suffix } : {}) },
+  };
+}
+
+/** A volume name Flisk accepts for a Compose key with dots or capitals; the Docker volume keeps its own name. */
+function volumeKey(source: string): string | undefined {
+  const key = source.toLowerCase().replace(/[^a-z0-9_-]+/g, "-");
+  return VOLUME_NAME.test(key) ? key : undefined;
+}
+
+/**
+ * One `volumes:` entry. Bind sources are resolved against the Compose file's folder. `rewritten` is set when a variable
+ * in the entry had to be filled in.
+ */
+function volumeOf(
+  entry: unknown,
+  composeDir: string,
+  vars: ComposeVars,
+): (VolumeMount & { rewritten?: string[] }) | undefined {
   let source: unknown;
   let target: unknown;
   let readOnly = false;
   let type: unknown;
   let selinux: "z" | "Z" | undefined;
   if (typeof entry === "string") {
-    // A `${NAME:-./path}` source has a colon of its own.
-    const match = entry.match(/^(\$\{[^}]*\}|[^:]*):([^:]*)(?::([^:]*))?$/);
-    if (!match) return undefined;
-    [, source, target] = match;
-    for (const option of match[3] === undefined ? [] : match[3].split(",")) {
+    const parts = splitColons(entry);
+    if (parts.length === 1) [target] = parts;
+    else if (parts.length <= 3) [source, target] = parts;
+    else return undefined;
+    for (const option of parts[2]?.split(",") ?? []) {
       if (option === "ro") readOnly = true;
       else if (option === "z" || option === "Z") selinux = option;
-      else if (option !== "rw") return undefined;
+      else if (!NO_EFFECT_OPTIONS.has(option)) return undefined;
     }
   } else if (isObj(entry)) {
     ({ source, target, type } = entry);
@@ -496,41 +654,55 @@ function volumeOf(entry: unknown, composeDir: string): VolumeMount | undefined {
   } else {
     return undefined;
   }
-  if (typeof source !== "string" || typeof target !== "string" || !CONTAINER_PATH.test(target))
-    return undefined;
-  // `${NAME:-./path}`: a bind path from the environment, with a default inside the project.
-  const fromEnv = source.match(
-    /^\$\{([A-Za-z_][A-Za-z0-9_]*)(:?-)(\.{1,2}(?:\/[A-Za-z0-9_.-]+)*\/?)\}$/,
-  );
-  if (fromEnv) {
-    const resolved = normalize(join(composeDir, fromEnv[3] as string));
-    if (resolved === ".." || resolved.startsWith("../")) return undefined;
-    return {
-      source: resolved,
-      target,
-      ...(readOnly ? { readOnly } : {}),
-      bind: true,
-      fromEnv: { name: fromEnv[1] as string, op: fromEnv[2] as ":-" | "-" },
-      ...(selinux ? { selinux } : {}),
-    };
+  const rewritten: string[] = [];
+  if (typeof target !== "string") return undefined;
+  if (target.includes("$")) {
+    const filled = interpolate(target, vars);
+    if (filled === undefined) return undefined;
+    rewritten.push(...variableNames(target));
+    target = filled;
   }
-  const bind = type === "bind" || source.startsWith(".") || source.startsWith("/");
-  if (!bind && selinux) return undefined;
-  if (!bind) {
-    return VOLUME_NAME.test(source)
-      ? { source, target, ...(readOnly ? { readOnly } : {}), bind }
-      : undefined;
-  }
-  if (isAbsolute(source) || !HOST_PATH.test(source)) return undefined;
-  const resolved = normalize(join(composeDir, source));
-  if (resolved === ".." || resolved.startsWith("../")) return undefined;
-  return {
-    source: resolved,
-    target,
+  if (!CONTAINER_PATH.test(target as string)) return undefined;
+  const done = (volume: VolumeMount) => ({
+    ...volume,
     ...(readOnly ? { readOnly } : {}),
-    bind,
-    ...(selinux ? { selinux } : {}),
-  };
+    // Compose relabels bind mounts only, so `:z` on a named volume changes nothing.
+    ...(selinux && volume.bind ? { selinux } : {}),
+    ...(rewritten.length ? { rewritten: [...new Set(rewritten)] } : {}),
+  });
+  // No source: an anonymous volume. It becomes a named one (see the caller).
+  if (source === undefined || source === "")
+    return type === "bind"
+      ? undefined
+      : done({ source: "", target: target as string, bind: false });
+  if (typeof source !== "string") return undefined;
+  // `$PWD` is the folder `docker compose` is run from: the Compose file's own.
+  source = source.replace(/^\$(?:PWD\b|\{PWD(?::?-[^}]*)?\})/, ".");
+  let path = source as string;
+  if (path.includes("$")) {
+    const kept = envSource(path, composeDir, vars);
+    if (kept)
+      return done({
+        source: kept.resolved,
+        target: target as string,
+        bind: true,
+        fromEnv: kept.fromEnv,
+      });
+    const filled = interpolate(path, vars);
+    if (filled === undefined || filled === "") return undefined;
+    rewritten.push(...variableNames(path));
+    path = filled;
+  }
+  const bind = type === "bind" || path.startsWith(".") || path.startsWith("/");
+  if (bind) {
+    const resolved = insideProject(path, composeDir);
+    return resolved === undefined
+      ? undefined
+      : done({ source: resolved, target: target as string, bind });
+  }
+  if (path.includes("/") || path.startsWith("~")) return undefined;
+  const key = volumeKey(path);
+  return key ? done({ source: key, target: target as string, bind, composeKey: path }) : undefined;
 }
 
 const ARG_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -879,6 +1051,9 @@ function secondsOf(value: unknown): number | undefined {
   return seconds > 0 ? seconds : undefined;
 }
 
+// biome-ignore lint/suspicious/noControlCharactersInRegex: matching control characters is the point
+const CONTROL_CHAR = /[\u0000-\u001f\u007f\u0085\u2028\u2029]/;
+
 /** Compose `healthcheck` as a probe command (exit 0 is ready). `NONE` and `disable` give no probe. */
 function healthProbeOf(healthcheck: unknown): HealthCheckProbe | undefined {
   if (!isObj(healthcheck) || healthcheck.disable === true) return undefined;
@@ -890,7 +1065,9 @@ function healthProbeOf(healthcheck: unknown): HealthCheckProbe | undefined {
     if (kind === "CMD" && rest.length > 0) command = rest;
     else if (kind === "CMD-SHELL" && rest.length > 0) command = ["sh", "-c", rest.join(" ")];
   }
-  if (!command) return undefined;
+  // A YAML block scalar ends in a newline; Flisk refuses line breaks and control characters in a probe.
+  command = command?.map((part) => part.trim());
+  if (!command || command.some((part) => part === "" || CONTROL_CHAR.test(part))) return undefined;
   const interval = secondsOf(healthcheck.interval);
   const timeout = secondsOf(healthcheck.timeout);
   const startPeriod = secondsOf(healthcheck.start_period);
@@ -929,11 +1106,26 @@ function modelsOf(uses: unknown, defined: unknown): ModelRef[] | undefined {
 const PROFILE = /^[a-z0-9][a-z0-9-]*$/;
 const TMPFS = /^\/[A-Za-z0-9_./-]*(:[a-z0-9=,_-]+)?$/;
 
-function profilesOf(value: unknown): string[] | undefined {
-  if (!Array.isArray(value) || value.length === 0) return undefined;
-  return value.every((p) => typeof p === "string" && PROFILE.test(p))
-    ? [...new Set(value as string[])]
-    : undefined;
+/**
+ * Compose profiles as Flisk names them (lowercase letters, digits and '-'). An empty name is active in a plain
+ * `docker compose up`, so such a service always starts. `renamed` lists the names that changed.
+ */
+function profilesOf(value: unknown): { kept?: string[]; renamed: string[]; ok: boolean } {
+  const renamed: string[] = [];
+  if (!Array.isArray(value) || !value.every((p) => typeof p === "string"))
+    return { renamed, ok: false };
+  if (value.length === 0 || value.includes("")) return { renamed, ok: true };
+  const kept: string[] = [];
+  for (const name of value as string[]) {
+    const plain = name
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, "-")
+      .replace(/^-+/, "");
+    if (!PROFILE.test(plain)) return { renamed, ok: false };
+    if (plain !== name) renamed.push(`${name} -> ${plain}`);
+    kept.push(plain);
+  }
+  return { kept: [...new Set(kept)], renamed, ok: true };
 }
 
 /** Compose env_file entries (a string, strings, or { path, required }) as paths from the import root; undefined when one leaves it. */
@@ -951,15 +1143,55 @@ function envFilesOf(value: unknown, composeDir: string): string[] | undefined {
   return out.length ? out : undefined;
 }
 
-/** tmpfs and deploy.resources.limits, and the parts that could not be carried over. */
-function runtimeLimitsOf(raw: Obj): {
+/** A Compose memory size (a byte count, or a number with b, k, m or g) as Flisk writes it; "" means no limit. */
+function memoryOf(value: unknown): string | undefined {
+  const text = typeof value === "number" ? String(value) : value;
+  if (typeof text !== "string") return undefined;
+  const match = /^([0-9]+(?:\.[0-9]+)?)\s*(?:([bkmg])(b?))?$/i.exec(text);
+  if (!match) return undefined;
+  const [, amount = "", unit = "", b = ""] = match;
+  if (Number(amount) === 0) return "";
+  if (!amount.includes(".")) return `${amount}${unit || "b"}${b}`;
+  const factor = 1024 ** "bkmg".indexOf(unit.toLowerCase() || "b");
+  return `${Math.round(Number(amount) * factor)}b`;
+}
+
+/** A Compose CPU count with at most two decimals; "" means no limit. */
+function cpusOf(value: unknown): number | string | undefined {
+  if (typeof value !== "number" && typeof value !== "string") return undefined;
+  if (!/^[0-9]*\.?[0-9]+$/.test(String(value))) return undefined;
+  const count = Number(value);
+  if (count === 0) return "";
+  if (Math.round(count * 100) / 100 !== count) return undefined;
+  return Number.isInteger(count) ? count : String(count);
+}
+
+/** Compose `gpus` or a `deploy.resources.reservations.devices` list as service.json `container.gpus`. */
+function gpusOf(value: unknown): "all" | number | undefined {
+  if (value === "all") return "all";
+  if (!Array.isArray(value) || value.length !== 1) return undefined;
+  const device = value[0];
+  if (!isObj(device) || device.device_ids !== undefined) return undefined;
+  if (device.driver !== undefined && device.driver !== "nvidia") return undefined;
+  const capabilities = Array.isArray(device.capabilities) ? device.capabilities : [];
+  if (device.driver === undefined && !capabilities.includes("gpu")) return undefined;
+  if (device.count === undefined || device.count === "all" || device.count === -1) return "all";
+  const count = Number(device.count);
+  return Number.isInteger(count) && count > 0 ? count : undefined;
+}
+
+type Limits = {
   tmpfs?: string[];
   cpus?: number | string;
   memory?: string;
-  dropped: string[];
-} {
+  gpus?: "all" | number;
+  ipc?: ContainerOptions["ipc"];
+};
+
+/** tmpfs, CPU and memory limits, GPUs and ipc, and the parts that could not be carried over. */
+function runtimeLimitsOf(raw: Obj): Limits & { dropped: string[] } {
   const dropped: string[] = [];
-  const out: { tmpfs?: string[]; cpus?: number | string; memory?: string } = {};
+  const out: Limits = {};
   if (raw.tmpfs !== undefined) {
     const list =
       typeof raw.tmpfs === "string" ? [raw.tmpfs] : Array.isArray(raw.tmpfs) ? raw.tmpfs : [];
@@ -967,28 +1199,162 @@ function runtimeLimitsOf(raw: Obj): {
     if (kept.length !== list.length || list.length === 0) dropped.push("tmpfs");
     if (kept.length) out.tmpfs = kept;
   }
+  const cpus = (value: unknown, key: string) => {
+    if (value === undefined) return;
+    const count = cpusOf(value);
+    if (count === undefined) dropped.push(key);
+    else if (count !== "") out.cpus = count;
+  };
+  const memory = (value: unknown, key: string) => {
+    if (value === undefined) return;
+    const size = memoryOf(value);
+    if (size === undefined) dropped.push(key);
+    else if (size !== "") out.memory = size;
+  };
+  // The older service-level keys first: `deploy.resources.limits` replaces them.
+  cpus(raw.cpus, "cpus");
+  memory(raw.mem_limit, "mem_limit");
+  if (raw.ipc !== undefined) {
+    if (["host", "private", "shareable", "none"].includes(raw.ipc as string))
+      out.ipc = raw.ipc as ContainerOptions["ipc"];
+    else dropped.push("ipc");
+  }
+  if (raw.gpus !== undefined) {
+    const gpus = gpusOf(raw.gpus);
+    if (gpus === undefined) dropped.push("gpus");
+    else out.gpus = gpus;
+  }
   if (raw.deploy !== undefined) {
     const deploy = isObj(raw.deploy) ? raw.deploy : {};
     const resources = isObj(deploy.resources) ? deploy.resources : {};
     const limits = isObj(resources.limits) ? resources.limits : {};
-    const cpus = typeof limits.cpus === "number" ? String(limits.cpus) : limits.cpus;
-    if (typeof cpus === "string" && /^[0-9]+(\.[0-9]{1,2})?$/.test(cpus) && Number(cpus) > 0)
-      out.cpus = Number.isInteger(Number(cpus)) && Number(cpus) >= 1 ? Number(cpus) : cpus;
-    else if (limits.cpus !== undefined) dropped.push("deploy.resources.limits.cpus");
-    if (typeof limits.memory === "string" && /^[0-9]+([bBkKmMgG][bB]?)?$/.test(limits.memory))
-      out.memory = limits.memory;
-    else if (limits.memory !== undefined) dropped.push("deploy.resources.limits.memory");
-    const other = [
+    cpus(limits.cpus, "deploy.resources.limits.cpus");
+    memory(limits.memory, "deploy.resources.limits.memory");
+    dropped.push(
+      ...Object.keys(limits)
+        .filter((k) => k !== "cpus" && k !== "memory")
+        .map((k) => `deploy.resources.limits.${k}`),
+    );
+    const reservations = isObj(resources.reservations) ? resources.reservations : {};
+    const gpus = gpusOf(reservations.devices);
+    if (gpus !== undefined) out.gpus = gpus;
+    // One replica in replicated mode is what Flisk runs anyway.
+    const asFlisk = (k: string) =>
+      (k === "replicas" && Number(deploy.replicas) === 1) ||
+      (k === "mode" && deploy.mode === "replicated");
+    dropped.push(
       ...Object.keys(deploy)
-        .filter((k) => k !== "resources")
+        .filter((k) => k !== "resources" && !asFlisk(k))
         .map((k) => `deploy.${k}`),
       ...Object.keys(resources)
-        .filter((k) => k !== "limits")
+        .filter(
+          (k) =>
+            k !== "limits" &&
+            !(
+              k === "reservations" &&
+              gpus !== undefined &&
+              Object.keys(reservations).join() === "devices"
+            ),
+        )
         .map((k) => `deploy.resources.${k}`),
-    ];
-    dropped.push(...other);
+    );
   }
   return { ...out, dropped };
+}
+
+/** Keys whose service.json field takes a plain value, so their variables are filled in as Compose would. */
+const PLAIN_VALUE_KEYS = [
+  "restart",
+  "user",
+  "shm_size",
+  "stop_grace_period",
+  "ipc",
+  "security_opt",
+  "extra_hosts",
+  "mem_limit",
+  "cpus",
+  "gpus",
+  "env_file",
+  "tmpfs",
+  "pull_policy",
+];
+
+/** A copy of a service with the variables of those keys filled in, and what was filled in. */
+function settle(raw: Obj, vars: ComposeVars): { service: Obj; notes: string[] } {
+  const notes: string[] = [];
+  const walk = (value: unknown, key: string): unknown => {
+    if (Array.isArray(value)) return value.map((v) => walk(v, key));
+    if (isObj(value))
+      return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, walk(v, key)]));
+    if (typeof value !== "string" || !value.includes("$")) return value;
+    const filled = interpolate(value, vars);
+    if (filled === undefined) return value;
+    const names = variableNames(value);
+    if (names.length)
+      notes.push(
+        `${key} ${JSON.stringify(value)} is read as ${JSON.stringify(filled)}: Flisk takes a plain value here, so it no longer follows ${names.join(", ")}`,
+      );
+    return filled;
+  };
+  const service: Obj = { ...raw };
+  for (const key of PLAIN_VALUE_KEYS)
+    if (service[key] !== undefined) service[key] = walk(service[key], key);
+  // Only aliases are read from a network; a fixed address there is not carried over either way.
+  if (isObj(service.networks))
+    service.networks = Object.fromEntries(
+      Object.entries(service.networks).map(([name, net]) => [
+        name,
+        isObj(net) && net.aliases !== undefined
+          ? { ...net, aliases: walk(net.aliases, "network alias") }
+          : net,
+      ]),
+    );
+  const deploy = service.deploy;
+  if (isObj(deploy)) {
+    const resources = isObj(deploy.resources) ? deploy.resources : undefined;
+    service.deploy = {
+      ...deploy,
+      ...(deploy.replicas !== undefined
+        ? { replicas: walk(deploy.replicas, "deploy.replicas") }
+        : {}),
+      ...(resources?.limits !== undefined
+        ? {
+            resources: {
+              ...resources,
+              limits: walk(resources.limits, "deploy.resources.limits"),
+            },
+          }
+        : {}),
+    };
+  }
+  return { service, notes };
+}
+
+/** A key that asks for what Flisk does anyway, so leaving it out changes nothing. */
+function changesNothing(key: string, service: Obj): boolean {
+  // Compose ignores `x-` extension fields.
+  if (key.startsWith("x-")) return true;
+  const value = service[key];
+  if (key === "pull_policy")
+    return (
+      value === "missing" ||
+      value === "if_not_present" ||
+      (value === "build" && service.build !== undefined)
+    );
+  if (key === "stop_signal") return value === "SIGTERM";
+  if (key === "scale") return value === 1;
+  return false;
+}
+
+/** `links:` entries as [service, alias]. Every service already reaches the others by name, so only another alias matters. */
+function linksOf(value: unknown, vars: ComposeVars): [string, string | undefined][] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry) => {
+    const text = typeof entry === "string" ? interpolate(entry, vars) : undefined;
+    if (!text) return [];
+    const [name = "", alias] = text.split(":");
+    return [[name, alias] as [string, string | undefined]];
+  });
 }
 
 /** A port in a health URL: digits, or a shell/Compose variable such as `$${PORT:-3000}` that a shell healthcheck uses. */
@@ -1004,7 +1370,8 @@ function healthPathOf(healthcheck: unknown): string | undefined {
   const test = healthcheck.test
     .filter((part): part is string => typeof part === "string")
     .join(" ");
-  const path = test.match(HEALTH_URL)?.[1];
+  // Shell punctuation after the URL (`curl .../health);`) is not part of it.
+  const path = test.match(HEALTH_URL)?.[1]?.replace(/[);,|&>]+$/, "");
   if (path === undefined) return undefined;
   // The query and fragment are not part of the route Traefik checks. The port may be a variable, so no URL parsing here.
   return path.split(/[?#]/)[0] || "/";
@@ -1079,29 +1446,31 @@ registerDetector({
     // `docker compose config` resolves include, extends and merges as `docker compose up` does; the YAML is the fallback.
     const resolved = composeConfigOf(absPath);
     const root = resolved ?? rawRoot;
-    const resolves =
-      isObj(rawRoot) &&
-      (rawRoot.include !== undefined ||
-        (isObj(rawRoot.services) &&
-          Object.values(rawRoot.services).some((s) => isObj(s) && s.extends !== undefined)));
-    if (!resolved && resolves)
-      skips.push({
-        ...base,
-        reason:
-          "uses include or extends, which only `docker compose config` resolves; docker compose was not available (or failed), so the file was read as YAML",
-      });
-    const services = isObj(root) && isObj(root.services) ? root.services : null;
-    if (!services || (!resolved && !isMap(doc.get("services", true)))) {
-      return { candidates, skips: [...skips, { ...base, reason: "no `services:` map" }] };
-    }
-
-    const project = projectNameOf(root, absPath);
     const absComposeDir = dirname(absPath);
+    const vars = readComposeVars(join(absComposeDir, ".env"));
     const planRoot = resolvePath(
       absComposeDir,
       ...(composeDir ? composeDir.split("/").map(() => "..") : []),
     );
     const projectRoot = findProjectBoundary(planRoot);
+    const written = isObj(root) && isObj(root.services) ? root.services : null;
+    const services =
+      written && !resolved ? resolveExtends(written, absComposeDir, projectRoot, vars) : written;
+    const unread =
+      isObj(rawRoot) &&
+      (rawRoot.include !== undefined ||
+        Object.values(services ?? {}).some((s) => isObj(s) && s.extends !== undefined));
+    if (!resolved && unread)
+      skips.push({
+        ...base,
+        reason:
+          "uses include or extends, which only `docker compose config` resolves; docker compose was not available (or failed), so the file was read as YAML",
+      });
+    if (!services || (!resolved && !isMap(doc.get("services", true)))) {
+      return { candidates, skips: [...skips, { ...base, reason: "no `services:` map" }] };
+    }
+
+    const project = projectNameOf(root, absPath);
 
     interface TopLevelDef {
       name: string;
@@ -1114,6 +1483,11 @@ registerDetector({
       kind: "secret" | "config",
       filePath: string,
     ): { file?: string; error?: string } => {
+      if (filePath.includes("$")) {
+        return {
+          error: `${kind} "${resName}" file ${JSON.stringify(filePath)} uses variables with no value; not translated`,
+        };
+      }
       if (isAnyAbsolute(filePath)) {
         return {
           error: `${kind} "${resName}" file ${JSON.stringify(filePath)} is outside the project root`,
@@ -1155,7 +1529,11 @@ registerDetector({
             unsupportedReason: `secret "${secName}" uses environment; not translated`,
           });
         } else if (typeof def.file === "string") {
-          const res = validateResourcePath(secName, "secret", def.file);
+          const res = validateResourcePath(
+            secName,
+            "secret",
+            interpolate(def.file, vars) ?? def.file,
+          );
           if (res.error) {
             topSecrets.set(secName, { name: secName, unsupportedReason: res.error });
           } else {
@@ -1189,7 +1567,11 @@ registerDetector({
             unsupportedReason: `config "${cfgName}" uses environment; not translated`,
           });
         } else if (typeof def.file === "string") {
-          const res = validateResourcePath(cfgName, "config", def.file);
+          const res = validateResourcePath(
+            cfgName,
+            "config",
+            interpolate(def.file, vars) ?? def.file,
+          );
           if (res.error) {
             topConfigs.set(cfgName, { name: cfgName, unsupportedReason: res.error });
           } else {
@@ -1223,20 +1605,33 @@ registerDetector({
       ),
     );
     const restartedByFlisk: string[] = [];
-    for (const [name, raw] of Object.entries(services)) {
-      if (!isObj(raw)) {
+    // Volume names taken: the top-level ones, so an anonymous volume never shares another volume's data.
+    const volumeNames = new Set(
+      Object.keys(isObj(root) && isObj(root.volumes) ? root.volumes : {}).map(volumeKey),
+    );
+    // Names another service links to a service by, added to that service after the loop.
+    const linkAliases = new Map<string, string[]>();
+    for (const [name, written] of Object.entries(services)) {
+      if (!isObj(written)) {
         skips.push({ ...base, reason: `service "${name}" is not a map` });
         continue;
       }
-      if (raw.extends !== undefined) {
+      if (written.extends !== undefined) {
         skips.push({
           ...base,
           reason: `service "${name}" uses \`extends\`; values are not resolved`,
         });
         continue;
       }
-      const profiles = profilesOf(raw.profiles);
-      if (raw.profiles !== undefined && !profiles) {
+      const { service: raw, notes: settled } = settle(written, vars);
+      for (const note of settled) skips.push({ ...base, reason: `service "${name}" ${note}` });
+      const { kept: profiles, renamed, ok } = profilesOf(raw.profiles ?? []);
+      if (renamed.length)
+        skips.push({
+          ...base,
+          reason: `service "${name}" profile names are written as ${renamed.join(", ")}`,
+        });
+      if (!ok) {
         skips.push({
           ...base,
           reason: `service "${name}" has profiles ${JSON.stringify(raw.profiles)} that Flisk cannot name (lowercase letters, digits and '-'); not imported`,
@@ -1250,7 +1645,8 @@ registerDetector({
       let standalone = true;
       if (raw.build !== undefined) {
         const build = isObj(raw.build) ? raw.build : { context: raw.build };
-        const context = typeof build.context === "string" ? build.context : ".";
+        const stated = typeof build.context === "string" ? build.context : ".";
+        const context = interpolate(stated, vars) ?? stated;
         const resolved = normalize(join(composeDir, context));
         if (
           isAbsolute(context) ||
@@ -1270,16 +1666,13 @@ registerDetector({
         if (typeof build.target === "string" && build.target.length > 0) buildTarget = build.target;
       }
 
-      const ports = [
-        ...new Set(
-          (Array.isArray(raw.ports) ? raw.ports : [])
-            .map(containerPort)
-            .filter((p): p is number => p !== undefined),
-        ),
-      ];
-      const unreadable = (Array.isArray(raw.ports) ? raw.ports : []).filter(
-        (entry) => containerPort(entry) === undefined,
+      const portEntries = (Array.isArray(raw.ports) ? raw.ports : []).map((entry) =>
+        readablePort(entry, vars),
       );
+      const ports = [
+        ...new Set(portEntries.map(containerPort).filter((p): p is number => p !== undefined)),
+      ];
+      const unreadable = portEntries.filter((entry) => containerPort(entry) === undefined);
       if (unreadable.length > 0) {
         skips.push({
           ...base,
@@ -1289,20 +1682,31 @@ registerDetector({
               : `service "${name}" has port entries that were not understood and ignored (${JSON.stringify(unreadable)}); only ${ports.join(", ")} was read`,
         });
       }
-      const httpPorts = ports.filter((port) => port <= 5999 && !NON_HTTP_PORTS.has(port));
-      const mailCatcher = typeof raw.image === "string" && MAIL_CATCHER_IMAGE.test(raw.image);
-      const selectedPort =
-        mailCatcher && ports.includes(MAIL_CATCHER_WEB_PORT)
-          ? MAIL_CATCHER_WEB_PORT
-          : httpPorts.length === 1
-            ? httpPorts[0]
-            : ports.length === 1
-              ? ports[0]
-              : undefined;
+      const image = typeof raw.image === "string" ? plainImage(raw.image, vars) : undefined;
+      if (image !== undefined) {
+        const gone = variableNames(raw.image as string).filter(
+          (v) => !variableNames(image).includes(v),
+        );
+        if (gone.length)
+          skips.push({
+            ...base,
+            reason: `service "${name}" image ${JSON.stringify(raw.image)} is written as ${JSON.stringify(image)}: it no longer follows ${gone.join(", ")}`,
+          });
+      }
+      const mailCatcher = image !== undefined && MAIL_CATCHER_IMAGE.test(image);
+      const selectedPort = mailCatcher
+        ? mailCatcherPortOf(ports)
+        : webPortOf(ports, image, healthPortOf(raw.healthcheck));
       // Any single published port that is not a known database/broker port is treated as HTTP,
       // including 8000 and 8080, except a mail catcher's SMTP port. A service whose image primarily
       // serves another protocol, or one with no published port, stays private.
-      const nonHttpImage = typeof raw.image === "string" && isNonHttpImage(raw.image);
+      // Neo4j and Qdrant publish Bolt and gRPC beside their web page; alone, those are not HTTP either.
+      const nonHttpImage =
+        image !== undefined &&
+        (isNonHttpImage(image) ||
+          (Object.hasOwn(WEB_PAGE_PORTS, imageBaseName(image)) &&
+            selectedPort !== undefined &&
+            SECONDARY_PORTS.has(selectedPort)));
       const exposeViaProxy =
         selectedPort !== undefined &&
         !NON_HTTP_PORTS.has(selectedPort) &&
@@ -1340,6 +1744,12 @@ registerDetector({
             ? condition
             : "service_started";
       }
+      for (const [target, alias] of linksOf(raw.links, vars)) {
+        if (!Object.hasOwn(services, target)) continue;
+        dependsOnConditions[target] ??= "service_started";
+        if (alias && alias !== target && NETWORK_ALIAS.test(alias))
+          linkAliases.set(target, [...(linkAliases.get(target) ?? []), alias]);
+      }
       const buildArgs = buildArgsOf(raw.build);
       if (raw.build !== undefined && isObj(raw.build) && raw.build.args !== undefined && !buildArgs)
         skips.push({
@@ -1352,11 +1762,7 @@ registerDetector({
           ...base,
           reason: `service "${name}" logging ${JSON.stringify(raw.logging)} has a driver or options Flisk does not accept; not used`,
         });
-      const dependsOn = Array.isArray(raw.depends_on)
-        ? raw.depends_on.filter((d): d is string => typeof d === "string")
-        : isObj(raw.depends_on)
-          ? Object.keys(raw.depends_on)
-          : [];
+      const dependsOn = Object.keys(dependsOnConditions);
       const command = commandOf(raw.command);
       const models = modelsOf(raw.models, isObj(root) ? root.models : undefined);
       const commandArgs = containerCommandOf(raw.command);
@@ -1379,6 +1785,11 @@ registerDetector({
         (raw.healthcheck.disable === true ||
           (Array.isArray(raw.healthcheck.test) && raw.healthcheck.test[0] === "NONE"));
       const healthProbe = healthOff ? false : healthProbeOf(raw.healthcheck);
+      if (healthProbe === undefined && isObj(raw.healthcheck) && raw.healthcheck.test !== undefined)
+        skips.push({
+          ...base,
+          reason: `service "${name}" healthcheck command has line breaks or an empty argument, which Flisk refuses; not used`,
+        });
       const envKeys = envNames(raw.environment);
       const env = envValues(raw.environment);
       const envRefs = envReferences(raw.environment);
@@ -1427,18 +1838,21 @@ registerDetector({
       // Every published port stays published on the same host address (service.json extraPorts). The routed port too,
       // when Compose gives it a host side ("${APP_PORT:-8000}:8000"), so the app is still reachable without Traefik
       // (and in an exported docker-compose.yml); a bare routed "8000" is reached through Traefik only.
-      const extraPorts = (Array.isArray(raw.ports) ? raw.ports : [])
-        .filter(
-          (entry) => containerPort(entry) !== selectedPort || !exposeViaProxy || hasHostSide(entry),
-        )
-        .map(publishedPort)
-        .filter((p): p is ExtraPort => p !== undefined);
+      const extraPorts = withoutRepeats(
+        portEntries
+          .filter(
+            (entry) =>
+              containerPort(entry) !== selectedPort || !exposeViaProxy || hasHostSide(entry),
+          )
+          .map(publishedPort)
+          .filter((p): p is ExtraPort => p !== undefined),
+      );
       let sidecarOf: string | undefined;
       if (raw.network_mode !== undefined) {
         const mode = typeof raw.network_mode === "string" ? raw.network_mode : "";
         if (mode.startsWith("service:") && mode.length > "service:".length) {
           sidecarOf = mode.slice("service:".length);
-        } else {
+        } else if (mode !== "bridge" && mode !== "default") {
           skips.push({
             ...base,
             reason: `service "${name}" network_mode "${mode}" is not translated; Flisk only shares another service's network (service:<name>)`,
@@ -1447,17 +1861,37 @@ registerDetector({
       }
       const volumes: VolumeMount[] = [];
       for (const entry of Array.isArray(raw.volumes) ? raw.volumes : []) {
-        const volume = volumeOf(entry, composeDir);
-        const dockerName =
-          volume && !volume.bind
-            ? dockerVolumeName(volume.source, isObj(root) ? root.volumes : undefined, project)
-            : undefined;
-        if (volume) volumes.push(dockerName ? { ...volume, name: dockerName } : volume);
-        else
+        const found = volumeOf(entry, composeDir, vars);
+        if (!found) {
           skips.push({
             ...base,
-            reason: `service "${name}" volume ${JSON.stringify(volumeText(entry))} is not translated (an anonymous volume, a path outside the imported directory, or Compose variables); not mounted`,
+            reason: `service "${name}" volume ${JSON.stringify(volumeText(entry))} is not translated (a path outside the imported directory, or Compose variables with no value); not mounted`,
           });
+          continue;
+        }
+        const { rewritten, composeKey, ...volume } = found;
+        if (rewritten)
+          skips.push({
+            ...base,
+            reason: `service "${name}" volume ${JSON.stringify(volumeText(entry))} is mounted as ${volume.source || "."}:${volume.target}: it no longer follows ${rewritten.join(", ")}`,
+          });
+        if (!volume.bind && volume.source === "") {
+          // `/data/a` and `/data-a` spell the same, so a second one gets a number.
+          const stem = volumeKey(`v-${name}${volume.target}`)?.slice(2) || "volume";
+          let source = stem;
+          for (let n = 2; volumeNames.has(source); n++) source = `${stem}-${n}`;
+          volumeNames.add(source);
+          volumes.push({ ...volume, source, anonymous: true });
+          continue;
+        }
+        const dockerName = volume.bind
+          ? undefined
+          : dockerVolumeName(
+              composeKey ?? volume.source,
+              isObj(root) ? root.volumes : undefined,
+              project,
+            );
+        volumes.push(dockerName ? { ...volume, name: dockerName } : volume);
       }
       // `on-failure:5` caps the retries at 5; service.json keeps the cap (1 to 100).
       const restart =
@@ -1471,7 +1905,9 @@ registerDetector({
           reason: `service "${name}" restart ${JSON.stringify(raw.restart)} is not a policy Flisk accepts (no, always, unless-stopped, on-failure, on-failure:1 to 100); not used`,
         });
       }
-      const untranslated = Object.keys(raw).filter((key) => !TRANSLATED_KEYS.has(key));
+      const untranslated = Object.keys(raw).filter(
+        (key) => !TRANSLATED_KEYS.has(key) && !changesNothing(key, raw),
+      );
       if (untranslated.length) {
         skips.push({
           ...base,
@@ -1526,7 +1962,9 @@ registerDetector({
           }
           if (topSec.file) {
             // A long-form entry may omit target or give one Compose cannot read as a path; mount at the usual place.
-            const target = targetPath ?? `/run/secrets/${sourceName}`;
+            // A relative target is a name under /run/secrets, as Compose reads it.
+            const stated = targetPath ?? sourceName;
+            const target = stated.startsWith("/") ? stated : `/run/secrets/${stated}`;
             secretFiles.push({
               name: sourceName,
               source: topSec.file,
@@ -1586,7 +2024,8 @@ registerDetector({
           }
           if (topCfg.file) {
             // A long-form entry may omit target or give one Compose cannot read as a path; mount at the usual place.
-            const target = targetPath ?? `/${sourceName}`;
+            const stated = targetPath ?? sourceName;
+            const target = stated.startsWith("/") ? stated : `/${stated}`;
             configs.push({
               name: sourceName,
               source: topCfg.file,
@@ -1614,8 +2053,8 @@ registerDetector({
           : undefined);
       // Only when Compose states nothing; the plan labels it "(image default)", not "(from Compose)".
       const imagePort =
-        statedPort === undefined && ports.length === 0 && typeof raw.image === "string"
-          ? defaultPortOfImage(raw.image)
+        statedPort === undefined && ports.length === 0 && image !== undefined
+          ? defaultPortOfImage(image)
           : undefined;
       const listenPort = statedPort ?? imagePort;
 
@@ -1624,7 +2063,7 @@ registerDetector({
         name,
         dir,
         standalone,
-        ...(typeof raw.image === "string" ? { image: raw.image } : {}),
+        ...(image !== undefined ? { image } : {}),
         ...(dockerfile ? { dockerfile } : {}),
         ...(buildTarget ? { buildTarget } : {}),
         ...(command ? { command } : {}),
@@ -1663,6 +2102,15 @@ registerDetector({
         sources: [base],
       });
       if (raw.restart === undefined && !awaitedJobs.has(name)) restartedByFlisk.push(name);
+    }
+    for (const [target, aliases] of linkAliases) {
+      const candidate = candidates.find((c) => c.name === target);
+      if (!candidate) continue;
+      const had = candidate.container?.networkAliases ?? [];
+      candidate.container = {
+        ...candidate.container,
+        networkAliases: [...new Set([...had, ...aliases])],
+      };
     }
     if (restartedByFlisk.length)
       skips.push({

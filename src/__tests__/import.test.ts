@@ -403,7 +403,7 @@ describe("Compose values Flisk cannot take as they are", () => {
 
   it("assigns a placeholder port and keeps the service private when Compose names no single port", () => {
     const { manifest, text } = plan(
-      "services:\n  web:\n    image: example/web:1\n    ports: ['8080:80', '8443:443']\n",
+      "services:\n  web:\n    image: example/web:1\n    ports: ['8080:81', '8443:82']\n",
     );
     expect(manifest("web").port).toBe(4000);
     expect(manifest("web").exposeViaProxy).toBe(false);
@@ -515,7 +515,7 @@ describe("Compose values Flisk cannot take as they are", () => {
         "    ports: ['4000:4000']",
         "    depends_on: [db, cache, web]",
         "  db:",
-        "    image: postgres:$PG_VERSION",
+        "    image: postgres:${BAD NAME}",
         "  cache:",
         "    image: 'redis:${TAG:?set \"TAG\"}'",
         "  web:",
@@ -525,7 +525,7 @@ describe("Compose values Flisk cannot take as they are", () => {
     expect(writes.items.map((i) => i.service.name)).toEqual(["api"]);
     expect(writes.rejected.map((r) => r.name).sort()).toEqual(["cache", "db", "web"]);
     expect(text).toContain(
-      'not written: db: image "postgres:$PG_VERSION" has characters Flisk does not accept (Compose variables may only be ${NAME}, ${NAME:-default} or ${NAME-default})',
+      'not written: db: image "postgres:${BAD NAME}" has characters Flisk does not accept (Compose variables may only be ${NAME}, ${NAME:-default} or ${NAME-default})',
     );
     expect(manifest("api")).not.toHaveProperty("dependsOn");
     expect(text).toContain("dependsOn not written, not in this import: cache, db, web");
@@ -539,11 +539,11 @@ describe("Compose values Flisk cannot take as they are", () => {
         "    image: example/api:1",
         "    ports: ['4000:4000']",
         "    healthcheck:",
-        "      test: ['CMD', 'curl', '-f', 'http://localhost:4000/health_check']",
+        "      test: ['CMD', 'curl', '-f', 'http://localhost:4000/health:check']",
       ].join("\n"),
     );
     expect(manifest("api").healthCheckPath).toBe("/");
-    expect(text).toContain('health path "/health_check" has characters Flisk does not accept');
+    expect(text).toContain('health path "/health:check" has characters Flisk does not accept');
   });
 
   it("reads scheme-less host:port/path and localhost/path healthchecks and notes when no path can be read", () => {
@@ -1334,7 +1334,7 @@ describe("Compose runtime keys (capabilities, ports, network_mode, volumes, rest
     const { manifest, text } = plan();
     expect(manifest("caddy")).toMatchObject({
       restart: "unless-stopped",
-      exposeViaProxy: false,
+      port: 80,
       extraPorts: [
         { port: 80, publish: "80" },
         { port: 443, publish: "443" },
@@ -1457,11 +1457,16 @@ describe("Compose runtime keys (capabilities, ports, network_mode, volumes, rest
     expect(text).toContain('cap_add ["NET_ADMIN","bad cap"] has values Flisk does not accept');
     expect(text).toContain('restart "sometimes" is not a policy Flisk accepts');
     expect(text).toContain('volume "/var/run/docker.sock:/var/run/docker.sock" is not translated');
-    expect(text).toContain('volume "/scratch" is not translated');
+    expect(text).toContain(
+      'volume /scratch had no name in Compose; it is the named volume "api-scratch"',
+    );
     expect(text).toContain('volume "../outside:/x" is not translated');
     expect(text).toContain('network_mode not written: "missing" is not in this import');
     expect(api.container).toEqual({ capAdd: ["NET_ADMIN"] });
-    expect(api.volumes).toEqual([{ source: "../../../ok", target: "/ok" }]);
+    expect(api.volumes).toEqual([
+      { source: "api-scratch", target: "/scratch" },
+      { source: "../../../ok", target: "/ok" },
+    ]);
     expect(api).not.toHaveProperty("restart");
   });
 });

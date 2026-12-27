@@ -135,6 +135,10 @@ export interface ContainerOptions {
   /** Compose deploy.resources.limits. */
   cpus?: number | string;
   memory?: string;
+  /** NVIDIA GPUs (Compose gpus, or deploy.resources.reservations.devices). */
+  gpus?: "all" | number;
+  /** Compose ipc. */
+  ipc?: "host" | "private" | "shareable" | "none";
   /** Compose stop_grace_period, a duration such as 30s, 1m30s or 500ms. */
   stopGracePeriod?: string;
   /** Other DNS names for this service on its network: Compose `networks.<net>.aliases`, and a renamed service's Compose name. */
@@ -164,7 +168,11 @@ export interface VolumeMount {
   /** The Docker volume's own name as Compose created it (myapp_data), so Flisk keeps using the install's data. */
   name?: string;
   /** A bind path from the environment, `${NAME:-./path}`: `source` is the default path, this is NAME and the operator. */
-  fromEnv?: { name: string; op: ":-" | "-" };
+  fromEnv?: { name: string; op: ":-" | "-" | ""; suffix?: string };
+  /** A Compose volume with no source: written as a named volume of this service. */
+  anonymous?: boolean;
+  /** The Compose key of a named volume, when `source` had to be respelled. */
+  composeKey?: string;
   /** SELinux relabel option of a bind mount (Compose :z / :Z). */
   selinux?: "z" | "Z";
 }
