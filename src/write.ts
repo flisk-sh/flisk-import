@@ -515,7 +515,17 @@ export function planWrites(plan: ImportPlan, force: boolean): WritePlan {
     // Bind mounts are relative to the service directory in service.json, and must stay inside the project.
     const serviceDir = dirname(path);
     const volumes = (service.volumes ?? []).flatMap((volume) => {
+      if (volume.anonymous)
+        notes.push(
+          `volume ${volume.target} had no name in Compose; it is the named volume "${volume.source}", which \`flisk down\` keeps`,
+        );
       if (!volume.bind) return [volume];
+      if (volume.fromEnv?.op === "") {
+        notes.push(
+          `volume ${volume.target} reads its path from ${volume.fromEnv.name}; set it to an absolute path in the project .env`,
+        );
+        return [{ ...volume, source: `\${${volume.fromEnv.name}}${volume.fromEnv.suffix ?? ""}` }];
+      }
       const absolute = resolve(plan.root, volume.source);
       const fromProject = relative(projectRoot, absolute).split("\\").join("/");
       if (fromProject === ".." || fromProject.startsWith("../")) {
@@ -528,7 +538,7 @@ export function planWrites(plan: ImportPlan, force: boolean): WritePlan {
       const path = rel.startsWith(".") ? rel : `./${rel}`;
       // `${NAME:-./path}` keeps reading NAME; its default is made relative to the service directory.
       const source = volume.fromEnv
-        ? `\${${volume.fromEnv.name}${volume.fromEnv.op}${path}}`
+        ? `\${${volume.fromEnv.name}${volume.fromEnv.op}${path}}${volume.fromEnv.suffix ?? ""}`
         : path;
       if (volume.fromEnv)
         notes.push(

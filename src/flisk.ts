@@ -31,7 +31,7 @@ export const BYO_PORT_RANGE = { min: 4000, max: 5999, label: "4000-5999" } as co
  * Values Flisk copies into generated Compose and Traefik config must match these, or `flisk up` refuses
  * the manifest (flisk `cli/src/utils/service-manifest.ts`, engine `manifest/parser.star`).
  */
-export const HEALTH_CHECK_PATH_PATTERN = /^\/[a-z0-9/-]*$/;
+export const HEALTH_CHECK_PATH_PATTERN = /^\/[A-Za-z0-9._~/-]*$/;
 /**
  * An image reference, which may hold Compose variables `${NAME}`, `${NAME:-default}` and `${NAME-default}` (postgres:${PG_VERSION:-18}-alpine);
  * Compose resolves them from the project .env. Nothing else: no quotes, spaces or newlines that could change generated YAML.

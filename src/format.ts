@@ -50,7 +50,10 @@ function extraPortText(port: ExtraPort): string {
 }
 
 function originalVolumeSource(volume: VolumeMount): string {
-  if (volume.fromEnv) return `\${${volume.fromEnv.name}${volume.fromEnv.op}${volume.source}}`;
+  if (volume.fromEnv) {
+    const { name, op, suffix = "" } = volume.fromEnv;
+    return `\${${name}${op}${op ? volume.source : ""}}${suffix}`;
+  }
   return volume.source.startsWith(".") ? volume.source : `./${volume.source}`;
 }
 
