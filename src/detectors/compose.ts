@@ -1271,7 +1271,6 @@ const PLAIN_VALUE_KEYS = [
   "ipc",
   "security_opt",
   "extra_hosts",
-  "networks",
   "mem_limit",
   "cpus",
   "gpus",
@@ -1300,6 +1299,16 @@ function settle(raw: Obj, vars: ComposeVars): { service: Obj; notes: string[] } 
   const service: Obj = { ...raw };
   for (const key of PLAIN_VALUE_KEYS)
     if (service[key] !== undefined) service[key] = walk(service[key], key);
+  // Only aliases are read from a network; a fixed address there is not carried over either way.
+  if (isObj(service.networks))
+    service.networks = Object.fromEntries(
+      Object.entries(service.networks).map(([name, net]) => [
+        name,
+        isObj(net) && net.aliases !== undefined
+          ? { ...net, aliases: walk(net.aliases, "network alias") }
+          : net,
+      ]),
+    );
   const deploy = service.deploy;
   if (isObj(deploy)) {
     const resources = isObj(deploy.resources) ? deploy.resources : undefined;
