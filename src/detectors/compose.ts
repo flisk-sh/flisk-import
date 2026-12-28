@@ -125,6 +125,13 @@ const SECONDARY_PORTS = new Set([
   35729, // LiveReload
 ]);
 
+/**
+ * Ports of other protocols: mail, LDAP, the Java debugger, Pulsar, Sieve and gRPC. Where a service lists one, the port
+ * left over is only taken for the page when it is a usual web port: a mail server's 12345 is not one.
+ */
+const PROTOCOL_PORTS = new Set([110, 143, 389, 465, 587, 636, 993, 995, 4190, 5005, 6650, 50051]);
+const USUAL_WEB_PORTS = new Set([80, 3000, 5000, 8000, 8080, 8888]);
+
 /** The web page of an image that also serves an API or another protocol, by the last path segment of its name. */
 const WEB_PAGE_PORTS: Record<string, number> = {
   minio: 9001,
@@ -132,7 +139,81 @@ const WEB_PAGE_PORTS: Record<string, number> = {
   qdrant: 6333,
   // Its dashboard; the entry points on 80 answer 404 to a host they have no route for.
   traefik: 8080,
+  rustfs: 9001,
+  "pgsty/silo": 9001, // the MinIO fork, same console
+  "jaegertracing/all-in-one": 16686,
+  jaeger: 16686,
+  "otel-lgtm": 3000, // Grafana
+  "aspire-dashboard": 18888,
+  keycloak: 8080,
+  localstack: 4566,
+  jellyfin: 8096,
+  photoprism: 2342,
+  transmission: 9091,
+  openobserve: 5080,
+  quickwit: 7280,
+  couchbase: 8091,
+  elasticmq: 9325,
+  "activemq-artemis": 8161,
+  sftpgo: 8080,
+  "grafana/alloy": 12345,
 };
+
+/** The page of a well-known image, looked up by `owner/name` and then by name. */
+function webPageOfImage(image: unknown): number | undefined {
+  if (typeof image !== "string") return undefined;
+  const path = image.split("@")[0]?.replace(/:[^/]*$/, "") ?? "";
+  for (const name of [path.split("/").slice(-2).join("/"), imageBaseName(image)])
+    if (Object.hasOwn(WEB_PAGE_PORTS, name)) return WEB_PAGE_PORTS[name];
+  return undefined;
+}
+
+/** Words in a port variable's name that say the port is, or is not, the page: `${FRONTEND_PORT:-3000}:3000`. */
+const PAGE_WORDS = ["WEB", "WEBUI", "UI", "FRONTEND"];
+const OTHER_PAGE_WORDS = ["DASHBOARD", "CONSOLE", "HTTP"];
+const NOT_PAGE_WORDS = ["API", "BACKEND", "ADMIN", "GRPC", "DEBUG", "DEBUGPY", "METRICS", "OTLP"];
+
+/** The port a Traefik service label of the file sends requests to. */
+function labelledPortOf(labels: unknown): number | undefined {
+  const lines = Array.isArray(labels)
+    ? labels.map(String)
+    : isObj(labels)
+      ? Object.entries(labels).map(([k, v]) => `${k}=${v}`)
+      : [];
+  const ports = new Set(
+    lines.flatMap((line) => {
+      const found = /^traefik\.http\.services\.[^.]+\.loadbalancer\.server\.port=(\d+)$/.exec(line);
+      return found ? [Number(found[1])] : [];
+    }),
+  );
+  return ports.size === 1 ? [...ports][0] : undefined;
+}
+
+/** The words of each variable a container port is published through: FRONTEND_PORT gives FRONTEND and PORT. */
+function namesOfPort(port: number, entries: unknown[], vars: ComposeVars): string[][] {
+  return entries.flatMap((entry) => {
+    const host = isObj(entry) ? entry.published : entry;
+    if (typeof host !== "string" || containerPort(readablePort(entry, vars)) !== port) return [];
+    return variableNames(host).map((name) => name.toUpperCase().split("_"));
+  });
+}
+
+function isNotPage(words: string[]): boolean {
+  return words.some((word) => NOT_PAGE_WORDS.includes(word));
+}
+
+/** The one port published through a variable such as FRONTEND_PORT, else DASHBOARD_PORT, CONSOLE_PORT or HTTP_PORT. */
+function namedPageOf(web: number[], entries: unknown[], vars: ComposeVars) {
+  for (const says of [PAGE_WORDS, OTHER_PAGE_WORDS]) {
+    const named = web.filter((port) =>
+      namesOfPort(port, entries, vars).some(
+        (words) => !isNotPage(words) && words.some((word) => says.includes(word)),
+      ),
+    );
+    if (named.length === 1) return named[0];
+  }
+  return undefined;
+}
 
 /** A mail catcher's page; without it, SMTP is preferred so that nothing is routed. */
 function mailCatcherPortOf(ports: number[]) {
@@ -142,13 +223,42 @@ function mailCatcherPortOf(ports: number[]) {
 }
 
 /** The one published port a person would open in a browser; undefined when the file does not make it clear. */
-function webPortOf(ports: number[], image: unknown, healthPort: number | undefined) {
+function webPortOf(
+  ports: number[],
+  image: unknown,
+  raw: Obj,
+  entries: unknown[],
+  vars: ComposeVars,
+) {
   if (ports.length === 1) return ports[0];
-  const web = ports.filter((port) => !NON_HTTP_PORTS.has(port) && !SECONDARY_PORTS.has(port));
-  if (web.length === 1) return web[0];
-  const name = typeof image === "string" ? imageBaseName(image) : "";
-  const known = Object.hasOwn(WEB_PAGE_PORTS, name) ? WEB_PAGE_PORTS[name] : undefined;
+  // A port published only as DEBUG_PORT or the like is a debugger's.
+  const forDebugging = (port: number) => {
+    const names = namesOfPort(port, entries, vars);
+    return (
+      names.length > 0 &&
+      names.every((words) => words.includes("DEBUG") || words.includes("DEBUGPY"))
+    );
+  };
+  const candidates = ports.filter(
+    (port) => !NON_HTTP_PORTS.has(port) && !SECONDARY_PORTS.has(port) && !forDebugging(port),
+  );
+  const web = candidates.filter((port) => !PROTOCOL_PORTS.has(port));
+  const only = web.length === 1 ? web[0] : undefined;
+  if (only !== undefined && (web.length === candidates.length || USUAL_WEB_PORTS.has(only)))
+    return only;
+  const labelled = labelledPortOf(raw.labels);
+  if (labelled !== undefined && web.includes(labelled)) return labelled;
+  const known = webPageOfImage(image);
   if (known !== undefined && web.includes(known)) return known;
+  const usual = usualPortOf(web, healthPortOf(raw.healthcheck));
+  // A port the file names as the page wins only over no choice, or over one it names as something else
+  // (BACKEND_PORT, DEBUG_PORT).
+  if (usual !== undefined && !namesOfPort(usual, entries, vars).some(isNotPage)) return usual;
+  return namedPageOf(web, entries, vars) ?? usual;
+}
+
+/** The health check's port, else the one in the usual application range, else plain HTTP. */
+function usualPortOf(web: number[], healthPort: number | undefined) {
   if (healthPort !== undefined && web.includes(healthPort)) return healthPort;
   // The usual application range, then plain HTTP: 3000 next to a dashboard on 8080, 80 next to Vite's 5173.
   const inAppRange = web.filter((port) => port <= 5999);
@@ -1720,7 +1830,7 @@ registerDetector({
       const mailCatcher = image !== undefined && MAIL_CATCHER_IMAGE.test(image);
       const selectedPort = mailCatcher
         ? mailCatcherPortOf(ports)
-        : webPortOf(ports, image, healthPortOf(raw.healthcheck));
+        : webPortOf(ports, image, raw, Array.isArray(raw.ports) ? raw.ports : [], vars);
       // Any single published port that is not a known database/broker port is treated as HTTP,
       // including 8000 and 8080, except a mail catcher's SMTP port. A service whose image primarily
       // serves another protocol, or one with no published port, stays private.
@@ -1728,7 +1838,7 @@ registerDetector({
       const nonHttpImage =
         image !== undefined &&
         (isNonHttpImage(image) ||
-          (Object.hasOwn(WEB_PAGE_PORTS, imageBaseName(image)) &&
+          (webPageOfImage(image) !== undefined &&
             selectedPort !== undefined &&
             SECONDARY_PORTS.has(selectedPort)));
       const exposeViaProxy =
