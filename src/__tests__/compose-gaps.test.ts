@@ -56,6 +56,101 @@ describe("interpolation", () => {
   });
 });
 
+describe("working_dir, hostname, tty and platform", () => {
+  it("writes them to container, with variables filled in", () => {
+    const { manifest } = run(
+      `services:
+  mail:
+    image: example/mail:1
+    working_dir: \${APP_DIR:-/srv}
+    hostname: mail.example.com
+    tty: \${TTY:-true}
+    platform: linux/amd64
+  plain:
+    image: example/plain:1
+    working_dir: ""
+    tty: false
+`,
+    );
+    expect(manifest("mail").container).toMatchObject({
+      workingDir: "/srv",
+      hostname: "mail.example.com",
+      tty: true,
+      platform: "linux/amd64",
+    });
+    expect(manifest("plain").container).toBeUndefined();
+  });
+
+  it("names a value Flisk refuses, and writes no host name on a sidecar", () => {
+    const { manifest, text } = run(
+      `services:
+  app:
+    image: example/app:1
+    working_dir: relative/dir
+    platform: windows/amd64
+  side:
+    image: example/side:1
+    hostname: side
+    network_mode: service:app
+`,
+    );
+    expect(manifest("app").container).toBeUndefined();
+    expect(manifest("side").container).toBeUndefined();
+    expect(text).toContain('working_dir "relative/dir" has values Flisk does not accept');
+    expect(text).toContain('platform "windows/amd64" has values Flisk does not accept');
+    expect(text).toContain('hostname "side" not written');
+  });
+});
+
+describe("the web port of a service with several ports", () => {
+  it.each([
+    ["rustfs/rustfs:latest", ['"9000:9000"', '"9001:9001"'], 9001],
+    ["pgsty/silo", ['"9000:9000"', '"9001:9001"'], 9001],
+    ["jaegertracing/all-in-one:1", ['"4318:4318"', '"16686:16686"'], 16686],
+    ["example/mail:1", ['"25:25"', '"587:587"', '"8080:8080"'], 8080],
+    ["example/app:1", ['"${FRONTEND_PORT:-3000}:3000"', '"${BACKEND_PORT:-8000}:8000"'], 3000],
+    ["example/app:1", ['"${API_PORT:-8001}:8001"', '"${WEB_PORT:-3782}:3782"'], 3782],
+    ["example/app:1", ['"${APP_PORT:-8000}:8000"', '"${DEBUG_PORT:-5678}:5678"'], 8000],
+    ["example/app:1", ['"143:143"', '"3000:3000"'], 3000],
+    ["example/app:1", ['"${DEBUG_BIND:-127.0.0.1}:3000:3000"', '"9000:9000"'], 3000],
+    // The file's own name for the plugin page does not move the page off port 80.
+    ["example/app:1", ['"${APP_PORT:-3000}:80"', '"${PLUGIN_UI_PORT:-3100}:81"'], 80],
+  ])("routes %s %j to %i", (image, ports, port) => {
+    const { manifest } = run(
+      `services:\n  app:\n    image: ${image}\n    ports: [${ports.map((p) => `'${p.slice(1, -1)}'`).join(", ")}]\n`,
+    );
+    expect(manifest("app")).toMatchObject({ port });
+    expect(manifest("app").exposeViaProxy).not.toBe(false);
+  });
+
+  it("takes the port a Traefik label names, and no leftover port of a mail server", () => {
+    const { manifest } = run(
+      `services:
+  labelled:
+    image: example/app:1
+    ports: ["7001:7001", "7002:7002"]
+    labels:
+      - traefik.http.services.app.loadbalancer.server.port=7002
+  mail:
+    image: example/mail:1
+    ports: ["143:143", "12345:12345"]
+  imap:
+    image: example/imap:1
+    ports: ["143:143", "4000:4000"]
+  debugger-port:
+    image: example/app:1
+    ports: ["5005:5005", "9100:9100"]
+    labels:
+      - traefik.http.services.a.loadBalancer.server.port=\${P:-5005}
+`,
+    );
+    expect(manifest("labelled")).toMatchObject({ port: 7002 });
+    expect(manifest("mail").exposeViaProxy).toBe(false);
+    expect(manifest("imap").exposeViaProxy).toBe(false);
+    expect(manifest("debugger-port")).toMatchObject({ port: 5005 });
+  });
+});
+
 describe("volumes", () => {
   it("keeps anonymous volumes, variable paths, $PWD and names with dots", () => {
     const { manifest, text } = run(
