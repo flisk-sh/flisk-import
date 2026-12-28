@@ -174,7 +174,7 @@ const OTHER_PAGE_WORDS = ["DASHBOARD", "CONSOLE", "HTTP"];
 const NOT_PAGE_WORDS = ["API", "BACKEND", "ADMIN", "GRPC", "DEBUG", "DEBUGPY", "METRICS", "OTLP"];
 
 /** The port a Traefik service label of the file sends requests to. */
-function labelledPortOf(labels: unknown): number | undefined {
+function labelledPortOf(labels: unknown, vars: ComposeVars): number | undefined {
   const lines = Array.isArray(labels)
     ? labels.map(String)
     : isObj(labels)
@@ -182,7 +182,9 @@ function labelledPortOf(labels: unknown): number | undefined {
       : [];
   const ports = new Set(
     lines.flatMap((line) => {
-      const found = /^traefik\.http\.services\.[^.]+\.loadbalancer\.server\.port=(\d+)$/.exec(line);
+      const found = /^traefik\.http\.services\.[^.]+\.loadbalancer\.server\.port=(\d+)$/i.exec(
+        interpolate(line, vars) ?? line,
+      );
       return found ? [Number(found[1])] : [];
     }),
   );
@@ -194,7 +196,10 @@ function namesOfPort(port: number, entries: unknown[], vars: ComposeVars): strin
   return entries.flatMap((entry) => {
     const host = isObj(entry) ? entry.published : entry;
     if (typeof host !== "string" || containerPort(readablePort(entry, vars)) !== port) return [];
-    return variableNames(host).map((name) => name.toUpperCase().split("_"));
+    // Only a variable named for a port says what it is for, not one for the bind address.
+    return variableNames(host)
+      .map((name) => name.toUpperCase().split("_"))
+      .filter((words) => words.some((word) => word.endsWith("PORT")));
   });
 }
 
@@ -246,20 +251,29 @@ function webPortOf(
   const only = web.length === 1 ? web[0] : undefined;
   if (only !== undefined && (web.length === candidates.length || USUAL_WEB_PORTS.has(only)))
     return only;
-  const labelled = labelledPortOf(raw.labels);
-  if (labelled !== undefined && web.includes(labelled)) return labelled;
+  // A Traefik label or a health check may name a protocol's port: the file says that it serves HTTP there.
+  const labelled = labelledPortOf(raw.labels, vars);
+  if (labelled !== undefined && candidates.includes(labelled)) return labelled;
   const known = webPageOfImage(image);
   if (known !== undefined && web.includes(known)) return known;
-  const usual = usualPortOf(web, healthPortOf(raw.healthcheck));
+  const health = healthPortOf(raw.healthcheck);
+  if (health !== undefined && candidates.includes(health) && PROTOCOL_PORTS.has(health))
+    return health;
+  // Next to a protocol's port, the fallback takes a usual web port only.
+  const usual =
+    health !== undefined && web.includes(health)
+      ? health
+      : usualPortOf(
+          web.length === candidates.length ? web : web.filter((port) => USUAL_WEB_PORTS.has(port)),
+        );
   // A port the file names as the page wins only over no choice, or over one it names as something else
   // (BACKEND_PORT, DEBUG_PORT).
   if (usual !== undefined && !namesOfPort(usual, entries, vars).some(isNotPage)) return usual;
   return namedPageOf(web, entries, vars) ?? usual;
 }
 
-/** The health check's port, else the one in the usual application range, else plain HTTP. */
-function usualPortOf(web: number[], healthPort: number | undefined) {
-  if (healthPort !== undefined && web.includes(healthPort)) return healthPort;
+/** The one port in the usual application range, else plain HTTP. */
+function usualPortOf(web: number[]) {
   // The usual application range, then plain HTTP: 3000 next to a dashboard on 8080, 80 next to Vite's 5173.
   const inAppRange = web.filter((port) => port <= 5999);
   if (inAppRange.length === 1) return inAppRange[0];
@@ -561,8 +575,9 @@ function containerOf(raw: Obj): { container?: ContainerOptions; dropped: string[
     else dropped.push(key);
   }
   if (raw.tty !== undefined) {
-    if (typeof raw.tty !== "boolean") dropped.push("tty");
-    else if (raw.tty) container.tty = true;
+    // A string is what a variable such as ${TTY:-true} was filled in with.
+    if (raw.tty === true || raw.tty === "true") container.tty = true;
+    else if (raw.tty !== false && raw.tty !== "false") dropped.push("tty");
   }
   return { ...(Object.keys(container).length ? { container } : {}), dropped };
 }
@@ -1400,6 +1415,7 @@ const PLAIN_VALUE_KEYS = [
   "shm_size",
   "working_dir",
   "hostname",
+  "tty",
   "platform",
   "stop_grace_period",
   "ipc",

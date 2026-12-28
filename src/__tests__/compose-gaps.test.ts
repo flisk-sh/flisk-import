@@ -64,7 +64,7 @@ describe("working_dir, hostname, tty and platform", () => {
     image: example/mail:1
     working_dir: \${APP_DIR:-/srv}
     hostname: mail.example.com
-    tty: true
+    tty: \${TTY:-true}
     platform: linux/amd64
   plain:
     image: example/plain:1
@@ -111,6 +111,8 @@ describe("the web port of a service with several ports", () => {
     ["example/app:1", ['"${FRONTEND_PORT:-3000}:3000"', '"${BACKEND_PORT:-8000}:8000"'], 3000],
     ["example/app:1", ['"${API_PORT:-8001}:8001"', '"${WEB_PORT:-3782}:3782"'], 3782],
     ["example/app:1", ['"${APP_PORT:-8000}:8000"', '"${DEBUG_PORT:-5678}:5678"'], 8000],
+    ["example/app:1", ['"143:143"', '"3000:3000"'], 3000],
+    ["example/app:1", ['"${DEBUG_BIND:-127.0.0.1}:3000:3000"', '"9000:9000"'], 3000],
     // The file's own name for the plugin page does not move the page off port 80.
     ["example/app:1", ['"${APP_PORT:-3000}:80"', '"${PLUGIN_UI_PORT:-3100}:81"'], 80],
   ])("routes %s %j to %i", (image, ports, port) => {
@@ -132,10 +134,20 @@ describe("the web port of a service with several ports", () => {
   mail:
     image: example/mail:1
     ports: ["143:143", "12345:12345"]
+  imap:
+    image: example/imap:1
+    ports: ["143:143", "4000:4000"]
+  debugger-port:
+    image: example/app:1
+    ports: ["5005:5005", "9100:9100"]
+    labels:
+      - traefik.http.services.a.loadBalancer.server.port=\${P:-5005}
 `,
     );
     expect(manifest("labelled")).toMatchObject({ port: 7002 });
     expect(manifest("mail").exposeViaProxy).toBe(false);
+    expect(manifest("imap").exposeViaProxy).toBe(false);
+    expect(manifest("debugger-port")).toMatchObject({ port: 5005 });
   });
 });
 
