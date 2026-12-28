@@ -162,7 +162,10 @@ const WEB_PAGE_PORTS: Record<string, number> = {
 /** The page of a well-known image, looked up by `owner/name` and then by name. */
 function webPageOfImage(image: unknown): number | undefined {
   if (typeof image !== "string") return undefined;
-  const path = image.split("@")[0]?.replace(/:[^/]*$/, "") ?? "";
+  const reference = image.split("@")[0] ?? "";
+  // A colon after the last slash starts the tag; one before it is a registry's port.
+  const tag = reference.indexOf(":", reference.lastIndexOf("/") + 1);
+  const path = tag === -1 ? reference : reference.slice(0, tag);
   for (const name of [path.split("/").slice(-2).join("/"), imageBaseName(image)])
     if (Object.hasOwn(WEB_PAGE_PORTS, name)) return WEB_PAGE_PORTS[name];
   return undefined;
