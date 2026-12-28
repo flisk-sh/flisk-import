@@ -226,6 +226,10 @@ const TRANSLATED_KEYS = new Set([
   "user",
   "security_opt",
   "shm_size",
+  "working_dir",
+  "hostname",
+  "tty",
+  "platform",
   "network_mode",
   "volumes",
   "restart",
@@ -271,6 +275,12 @@ const EXTRA_HOST_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,252}$/;
 const EXTRA_HOST_ADDRESS =
   /^(?:host-gateway|[0-9]{1,3}(?:\.[0-9]{1,3}){3}|\[?[0-9A-Fa-f.]*:[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*\]?)$/;
 const ULIMIT_NAME = /^[a-z]+$/;
+/** The values Flisk accepts for container.workingDir, container.hostname and container.platform. */
+const PROCESS_FIELDS = [
+  ["working_dir", "workingDir", /^\/[A-Za-z0-9_.@+/-]*$/],
+  ["hostname", "hostname", /^[A-Za-z0-9]([A-Za-z0-9.-]{0,61}[A-Za-z0-9])?$/],
+  ["platform", "platform", /^linux\/[a-z0-9_]+(\/v[0-9]+)?$/],
+] as const;
 
 /** One extra_hosts entry as `name:address`; undefined when either side is not one Flisk accepts. */
 function extraHostOf(name: unknown, address: unknown): string | undefined {
@@ -432,6 +442,17 @@ function containerOf(raw: Obj): { container?: ContainerOptions; dropped: string[
     const size = shmSizeOf(raw.shm_size);
     if (size) container.shmSize = size;
     else dropped.push("shm_size");
+  }
+  for (const [key, field, pattern] of PROCESS_FIELDS) {
+    const value = raw[key];
+    // An empty value is Compose's default, so there is nothing to carry over.
+    if (value === undefined || value === null || value === "") continue;
+    if (typeof value === "string" && pattern.test(value)) container[field] = value;
+    else dropped.push(key);
+  }
+  if (raw.tty !== undefined) {
+    if (typeof raw.tty !== "boolean") dropped.push("tty");
+    else if (raw.tty) container.tty = true;
   }
   return { ...(Object.keys(container).length ? { container } : {}), dropped };
 }
@@ -1267,6 +1288,9 @@ const PLAIN_VALUE_KEYS = [
   "restart",
   "user",
   "shm_size",
+  "working_dir",
+  "hostname",
+  "platform",
   "stop_grace_period",
   "ipc",
   "security_opt",

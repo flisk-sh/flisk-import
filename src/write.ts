@@ -475,6 +475,13 @@ export function planWrites(plan: ImportPlan, force: boolean): WritePlan {
         notes.push(
           `network aliases not written (${aliases.join(", ")}): a sidecar shares "${sidecarOf}"'s network`,
         );
+      if (container?.hostname) {
+        notes.push(
+          `hostname "${container.hostname}" not written: a sidecar shares "${sidecarOf}"'s network`,
+        );
+        const { hostname: _hostname, ...rest } = container;
+        container = Object.keys(rest).length ? rest : undefined;
+      }
       if (container?.networkAliases) {
         const { networkAliases: _aliases, ...rest } = container;
         container = Object.keys(rest).length ? rest : undefined;

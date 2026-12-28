@@ -56,6 +56,52 @@ describe("interpolation", () => {
   });
 });
 
+describe("working_dir, hostname, tty and platform", () => {
+  it("writes them to container, with variables filled in", () => {
+    const { manifest } = run(
+      `services:
+  mail:
+    image: example/mail:1
+    working_dir: \${APP_DIR:-/srv}
+    hostname: mail.example.com
+    tty: true
+    platform: linux/amd64
+  plain:
+    image: example/plain:1
+    working_dir: ""
+    tty: false
+`,
+    );
+    expect(manifest("mail").container).toMatchObject({
+      workingDir: "/srv",
+      hostname: "mail.example.com",
+      tty: true,
+      platform: "linux/amd64",
+    });
+    expect(manifest("plain").container).toBeUndefined();
+  });
+
+  it("names a value Flisk refuses, and writes no host name on a sidecar", () => {
+    const { manifest, text } = run(
+      `services:
+  app:
+    image: example/app:1
+    working_dir: relative/dir
+    platform: windows/amd64
+  side:
+    image: example/side:1
+    hostname: side
+    network_mode: service:app
+`,
+    );
+    expect(manifest("app").container).toBeUndefined();
+    expect(manifest("side").container).toBeUndefined();
+    expect(text).toContain('working_dir "relative/dir" has values Flisk does not accept');
+    expect(text).toContain('platform "windows/amd64" has values Flisk does not accept');
+    expect(text).toContain('hostname "side" not written');
+  });
+});
+
 describe("volumes", () => {
   it("keeps anonymous volumes, variable paths, $PWD and names with dots", () => {
     const { manifest, text } = run(

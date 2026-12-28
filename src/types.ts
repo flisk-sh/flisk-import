@@ -139,6 +139,14 @@ export interface ContainerOptions {
   gpus?: "all" | number;
   /** Compose ipc. */
   ipc?: "host" | "private" | "shareable" | "none";
+  /** Compose working_dir, an absolute path in the container. */
+  workingDir?: string;
+  /** Compose hostname. */
+  hostname?: string;
+  /** Compose tty. */
+  tty?: boolean;
+  /** Compose platform, such as linux/amd64. */
+  platform?: string;
   /** Compose stop_grace_period, a duration such as 30s, 1m30s or 500ms. */
   stopGracePeriod?: string;
   /** Other DNS names for this service on its network: Compose `networks.<net>.aliases`, and a renamed service's Compose name. */
