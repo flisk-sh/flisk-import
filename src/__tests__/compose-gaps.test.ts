@@ -266,6 +266,59 @@ describe("limits, profiles, links and ports", () => {
     );
     expect(manifest("web").extraPorts).toEqual([{ port: 4100, publish: "127.0.0.1:${P:-4100}" }]);
   });
+
+  it("keeps required-variable host ports routed with their custom Compose error message", () => {
+    const expr = "${WEB_PORT:?[Config Error] Missing required WEB_PORT in backend/.env}";
+    const { manifest, text } = run(
+      `services:\n  web:\n    image: nginx:1.27\n    ports:\n      - "${expr}:80"\n`,
+      { ".env": "WEB_PORT=8080\n" },
+    );
+    expect(manifest("web")).toMatchObject({
+      port: 80,
+      extraPorts: [{ port: 80, publish: expr }],
+    });
+    expect(manifest("web").exposeViaProxy).not.toBe(false);
+    expect(text).not.toContain("ports not understood");
+  });
+
+  it("handles required-variable host ports with IP, udp, `?`, and long syntax while rejecting unsafe messages", () => {
+    const { manifest, text } = run(
+      [
+        "services:",
+        "  ipudp:",
+        "    image: nginx:1.27",
+        '    ports: ["127.0.0.1:${WEB_PORT:?set web-port}:80/udp"]',
+        "  unsetonly:",
+        "    image: nginx:1.27",
+        '    ports: ["${WEB_PORT?missing}:80"]',
+        "  long:",
+        "    image: nginx:1.27",
+        "    ports:",
+        '      - { target: 80, published: "${WEB_PORT:?missing in backend/.env}", protocol: tcp }',
+        "  unsafe:",
+        "    image: nginx:1.27",
+        "    ports: ['${WEB_PORT:?bad\"quote}:80']",
+      ].join("\n"),
+    );
+    expect(manifest("ipudp")).toMatchObject({
+      port: 80,
+      extraPorts: [{ port: 80, publish: "127.0.0.1:${WEB_PORT:?set web-port}", protocol: "udp" }],
+    });
+    expect(manifest("unsetonly")).toMatchObject({
+      port: 80,
+      extraPorts: [{ port: 80, publish: "${WEB_PORT?missing}" }],
+    });
+    expect(manifest("long")).toMatchObject({
+      port: 80,
+      extraPorts: [{ port: 80, publish: "${WEB_PORT:?missing in backend/.env}" }],
+    });
+    expect(manifest("unsafe")).toMatchObject({
+      port: 80,
+      extraPorts: [{ port: 80 }],
+    });
+    expect(manifest("unsafe").exposeViaProxy).not.toBe(false);
+    expect(text).not.toContain("ports not understood");
+  });
 });
 
 describe("secrets and probes", () => {
