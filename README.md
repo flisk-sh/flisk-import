@@ -102,8 +102,9 @@ bun install && bun run build && bun run test
 ## Publishing
 
 `flisk-import` is published to npmjs.org by the workflow in
-[`.github/workflows/publish-npm.yml`](.github/workflows/publish-npm.yml), triggered by a
-GitHub release. It uses **npm trusted publishing (OIDC)**, so no long-lived npm token
+[`.github/workflows/publish-npm.yml`](.github/workflows/publish-npm.yml). Bump `version` in
+`package.json` and merge: a push to main with a version npm does not have yet publishes it and
+records the GitHub release `v<version>`. Publishing a release by hand still works. It uses **npm trusted publishing (OIDC)**, so no long-lived npm token
 lives in this repository. The package is published under two names: the unscoped
 `flisk-import` and the scoped `@flisk-sh/flisk-import` (the same archive with the name
 rewritten in the packed manifest).
