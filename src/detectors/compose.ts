@@ -62,12 +62,23 @@ function readablePort(entry: unknown, vars: ComposeVars): unknown {
   return whole && /^[0-9.:-]+(?:\/(?:tcp|udp))?$/.test(whole) ? whole : entry;
 }
 
+/** Splits a short-syntax `ports:` entry into mapping and protocol without cutting a `/` inside `${...}`. */
+function splitPortMapping(entry: string): { mapping: string; protocol: "tcp" | "udp" } {
+  const match = /\/(tcp|udp)$/i.exec(entry);
+  if (!match) return { mapping: entry, protocol: "tcp" };
+  return {
+    mapping: entry.slice(0, match.index),
+    protocol: match[1]?.toLowerCase() === "udp" ? "udp" : "tcp",
+  };
+}
+
 /** Container-side port of one `ports:` entry, in short or long syntax. */
 function containerPort(entry: unknown): number | undefined {
   if (typeof entry === "number") return entry;
   if (isObj(entry)) return typeof entry.target === "number" ? entry.target : undefined;
   if (typeof entry !== "string") return undefined;
-  const last = (entry.split("/")[0] ?? "").split(":").pop() ?? "";
+  const { mapping } = splitPortMapping(entry);
+  const last = splitColons(mapping).pop() ?? "";
   const first = last.split("-")[0] ?? "";
   return /^\d+$/.test(first) ? Number.parseInt(first, 10) : undefined;
 }
@@ -587,10 +598,28 @@ function containerOf(raw: Obj): { container?: ContainerOptions; dropped: string[
 
 /** One published port: container port, host port when Compose names a literal one, and protocol. */
 /**
- * A `publish` value Flisk accepts: digits, dots, colons and `${NAME:-default}` or `${NAME-default}` with a port or IPv4
- * address:port default.
+ * A `publish` value Flisk accepts: digits, dots, colons, `${NAME:-default}`, `${NAME-default}`, and `${NAME:?message}` /
+ * `${NAME?message}` (printable ASCII without quotes, `$`, backslashes or braces).
  */
-const PUBLISH = /^(?:[0-9.:]|\$\{[A-Za-z_][A-Za-z0-9_]*:?-[0-9.:]+\})+$/;
+const PUBLISH =
+  /^(?:[0-9.:]|\$\{[A-Za-z_][A-Za-z0-9_]*(?::?-[0-9.:]+|:?\?[\x20-\x21\x23\x25-\x5b\x5d-\x7a\x7c\x7e]*)\})+$/;
+
+/** Mirrors unresolvedHostPort in flisk-cli so an unresolved `publish` template is emitted only when Flisk accepts it. */
+function isValidUnresolvedPublish(publish: string): boolean {
+  const last =
+    publish
+      .replace(/\$\{[^}]*\}/g, "\u0000")
+      .split(":")
+      .pop() ?? "";
+  const pieces = last.split("\u0000");
+  if (
+    pieces.some((piece) => /^[0-9]+$/.test(piece) && (piece.length > 5 || Number(piece) > 65535))
+  ) {
+    return false;
+  }
+  if (pieces.length > 1) return true;
+  return /^[0-9]+$/.test(last) && Number(last) >= 1;
+}
 
 /** `8000` or `127.0.0.1:8000` with a real port number: what Flisk can publish once defaults are filled in. */
 function isMapping(value: string | undefined): boolean {
@@ -622,7 +651,15 @@ function hostSideOf(port: number, hostIp: string | undefined, hostPort: string |
       : {};
   if (hostPort?.includes("${")) {
     const publish = hostIp ? `${hostIp}:${hostPort}` : hostPort;
-    return PUBLISH.test(publish) && isMapping(interpolate(publish, {})) ? { publish } : undefined;
+    if (!PUBLISH.test(publish)) return undefined;
+    const interpolated = interpolate(publish, {});
+    return (
+      interpolated !== undefined
+        ? isMapping(interpolated)
+        : isValidUnresolvedPublish(publish)
+    )
+      ? { publish }
+      : undefined;
   }
   if (hostIp === undefined || hostIp === "") {
     // A bare container port ("3000") gets a random host port from Compose; Flisk keeps it on 127.0.0.1.
@@ -680,7 +717,7 @@ function composeConfigOf(absPath: string): Obj | undefined {
 /** Whether a `ports:` entry names a host port ("8000:8000", "127.0.0.1:8000:8000", `published:`), not only a container port. */
 function hasHostSide(entry: unknown): boolean {
   if (isObj(entry)) return entry.published !== undefined && entry.published !== "";
-  return typeof entry === "string" && (entry.split("/")[0] ?? "").includes(":");
+  return typeof entry === "string" && splitColons(splitPortMapping(entry).mapping).length > 1;
 }
 
 function publishedPort(entry: unknown): ExtraPort | undefined {
@@ -695,11 +732,12 @@ function publishedPort(entry: unknown): ExtraPort | undefined {
     if (entry.protocol === "udp") protocol = "udp";
     hostSide = hostSideOf(port, hostIp, published);
   } else if (typeof entry === "string") {
-    const [mapping, proto] = entry.split("/");
-    if (proto === "udp") protocol = "udp";
-    // [HOST_IP:][HOST_PORT:]CONTAINER_PORT, where the host side may hold ${VAR:-default}, which has colons of its own.
-    const match = (mapping ?? "").match(/^(?:(.*):)?([^:]+)$/);
-    const host = match?.[1];
+    const parsed = splitPortMapping(entry);
+    protocol = parsed.protocol;
+    // [HOST_IP:][HOST_PORT:]CONTAINER_PORT, where the host side may hold ${VAR:-default} or ${VAR:?msg} with colons or slashes.
+    const sides = splitColons(parsed.mapping);
+    sides.pop();
+    const host = sides.length > 0 ? sides.join(":") : undefined;
     if (host === undefined) hostSide = hostSideOf(port, undefined, undefined);
     else if (host.includes("${")) hostSide = hostSideOf(port, undefined, host);
     else {
