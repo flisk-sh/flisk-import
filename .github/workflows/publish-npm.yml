@@ -17,7 +17,12 @@ name: Publish flisk-import to npm
 # The first version is published with the NPM_TOKEN repository secret, because npm cannot
 # publish a package that does not exist yet through OIDC. Once the trusted publisher is
 # configured and has done its first publish, the secret can be removed again.
+# A version bump releases itself: a push to main that changes package.json publishes a version npm does not have yet,
+# then records it as the GitHub release v<version>. Publishing a release by hand still works.
 on:
+  push:
+    branches: [main]
+    paths: [package.json, .github/workflows/publish-npm.yml]
   release:
     types: [published]
 
@@ -25,19 +30,52 @@ permissions:
   contents: read
 
 concurrency:
-  group: npm-publish-${{ github.event.release.tag_name }}
+  group: npm-publish-${{ github.event.release.tag_name || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
-  # Publish only when every check on the tagged commit is green.
+  release-plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      publish: ${{ steps.plan.outputs.publish }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Is there a version to publish
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "release" ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          version="$(node -p "require('./package.json').version")"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          if npm view "flisk-import@$version" version >/dev/null 2>&1; then
+            echo "flisk-import@$version is already on npm: nothing to publish."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Publish only when every check on the released commit is green.
   release-gate:
+    needs: release-plan
+    if: needs.release-plan.outputs.publish == 'true'
     uses: flisk-sh/.github/.github/workflows/release-gate.yml@f4a7cf54a888162729b0710bfbc54e92b0128c80 # v1.5.0
+    with:
+      require: test
     permissions:
       contents: read
       checks: read
 
   publish:
-    needs: release-gate
+    needs: [release-plan, release-gate]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -46,7 +84,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.release.tag_name }}
+          ref: ${{ github.event.release.tag_name || github.sha }}
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -73,9 +111,11 @@ jobs:
       - name: Check release version and pack package
         id: package
         shell: bash
+        env:
+          TAG: ${{ needs.release-plan.outputs.tag }}
         run: |
           set -euo pipefail
-          tag_version="${GITHUB_REF_NAME#v}"
+          tag_version="${TAG#v}"
           package_version="$(node -p "require('./package.json').version")"
           if [[ "$tag_version" != "$package_version" ]]; then
             echo "::error::Release tag version '$tag_version' does not match package version '$package_version'."
@@ -257,3 +297,17 @@ jobs:
           path: ${{ steps.package.outputs.tarball }}
           if-no-files-found: error
           retention-days: 30
+
+  release-record:
+    needs: [release-plan, publish]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Tag and release what was published
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release-plan.outputs.tag }}
+        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --generate-notes
