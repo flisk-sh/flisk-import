@@ -143,7 +143,7 @@ function urlPasswordReference(value: string): string | undefined {
   const name = BARE_COMPOSE_REFERENCE.exec(password);
   // A literal user can itself be a token, and the scheme, host, path and query still have to pass the ordinary checks.
   const remainder = `${scheme}${composeTemplateText(rest) ?? rest}`;
-  if (hasSecretShape(user) || looksSecret(remainder)) return undefined;
+  if (looksSecret(composeTemplateText(user) ?? user) || looksSecret(remainder)) return undefined;
   return name?.[1] ?? name?.[2];
 }
 
