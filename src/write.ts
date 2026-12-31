@@ -129,6 +129,24 @@ function looksSecret(value: string): boolean {
   return hasSecretShape(value) || /SECRET|TOKEN|PASSWORD|PASSWD/i.test(value);
 }
 
+/**
+ * A URL whose password is nothing but a bare `$NAME` or `${NAME}` (`postgres://app:${DB_PASSWORD}@db/app`) commits no
+ * credential: returns that name, so the service can require it. Undefined when the URL holds any other credential.
+ */
+function urlPasswordReference(value: string): string | undefined {
+  const match =
+    /^([a-z][a-z0-9+.-]*:\/\/)([^\s:@/?#]*):(\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*)@([^\s@]+)$/i.exec(
+      value,
+    );
+  if (!match) return undefined;
+  const [, scheme = "", user = "", password = "", rest = ""] = match;
+  const name = BARE_COMPOSE_REFERENCE.exec(password);
+  // A literal user can itself be a token, and the scheme, host, path and query still have to pass the ordinary checks.
+  const remainder = `${scheme}${composeTemplateText(rest) ?? rest}`;
+  if (hasSecretShape(user) || looksSecret(remainder)) return undefined;
+  return name?.[1] ?? name?.[2];
+}
+
 /** Sample values Compose files commit for local dev; copying them protects nothing and keeps a fresh clone working. */
 const PLACEHOLDER_CREDENTIAL =
   /^(?:pass(?:word|wd)?|secret|changeme|example|postgres|mysql|mariadb|root|admin|guest|test|dev)$/i;
@@ -350,7 +368,8 @@ export function planWrites(plan: ImportPlan, force: boolean): WritePlan {
         // A pure expression is committed unless a credential-named key reads a bare `${VAR}`: that value is not
         // in the Compose file, so the service must require it. An alias keeps the expression so the container key
         // is filled from the referenced variable. A mixed expression is committed only when the literal text left
-        // after taking the expressions out could not be a credential (`mongodb://${USER}:${PASSWORD:-x}@db/app` can).
+        // after taking the expressions out could not be a credential (`mongodb://${USER}:${PASSWORD:-x}@db/app` can). A URL
+        // whose password is a bare reference is committed too, and requires that variable.
         const text = composeTemplateText(reference) ?? "";
         const bareReferenceMatch = BARE_COMPOSE_REFERENCE.exec(reference);
         const bareReference = bareReferenceMatch?.[1] ?? bareReferenceMatch?.[2];
@@ -368,6 +387,11 @@ export function planWrites(plan: ImportPlan, force: boolean): WritePlan {
           (isComposeExpression(reference) || (!CREDENTIAL_NAME.test(key) && !looksSecret(text)))
         )
           env[key] = reference;
+        const password = urlPasswordReference(reference);
+        if (password !== undefined && ENV_NAME.test(password)) {
+          env[key] = reference;
+          requiredReferences.add(password);
+        }
       } else if (literal !== undefined && isSecretFilePath(key, literal)) env[key] = literal;
       else if (
         literal !== undefined &&
