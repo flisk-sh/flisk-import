@@ -2247,12 +2247,13 @@ describe("env values that mix Compose expressions with literal text", () => {
     applyWrites(planWrites(buildPlan(root), false));
     const php = JSON.parse(readFileSync(serviceJson("php"), "utf8"));
     expect(php.env).toEqual({
+      DATABASE_URL: "postgres://app:${DB_PASSWORD}@database:5432/app",
       MONGODB_CONNECTIONSTRING:
         "mongodb://${U:-app}:${P:-${ROOT:-changeme}}@mongodb:27017/eddi?authSource=eddi",
       SERVER_NAME: "${SERVER_NAME:-localhost, :443}, php:80",
     });
-    // A literal user (app:) or token query parameter stays secret.
-    expect(php.secrets.required.sort()).toEqual(["API_TOKEN", "BAD", "DATABASE_URL", "HOOK_URL"]);
+    // A token query parameter stays secret. A URL whose password is a bare reference requires that variable.
+    expect(php.secrets.required.sort()).toEqual(["API_TOKEN", "BAD", "DB_PASSWORD", "HOOK_URL"]);
   });
 });
 
