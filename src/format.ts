@@ -157,6 +157,12 @@ export function formatPlan(plan: ImportPlan, writes: WritePlan): string {
         out.push(`    depends:   ${dependencies.map(dependencyText).join(", ")}`);
       const profiles = list<string>(manifest.profiles);
       if (profiles.length) out.push(`    profiles:  ${profiles.join(", ")}`);
+      if (typeof manifest.restart === "string") out.push(`    restart:   ${manifest.restart}`);
+      const container = object(manifest.container);
+      const limits = ["cpus", "memory"]
+        .filter((key) => container[key] !== undefined)
+        .map((key) => `${key} ${container[key]}`);
+      if (limits.length) out.push(`    limits:    ${limits.join(", ")}`);
     } else if (service.dependsOn.length) out.push(`    depends:   ${service.dependsOn.join(", ")}`);
     if (service.language)
       out.push(`    runtime:   ${service.language} (detected, not mapped to a native provider)`);
