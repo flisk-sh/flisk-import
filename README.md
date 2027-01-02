@@ -26,7 +26,7 @@ Read only: docker-compose.yml. Lines below name what was not translated.
   .flisk/project.json  [create Flisk project]
 ```
 
-For a service with extra ports, mounts, a profile and a dependency, the service block shows what will be written, not only what was dropped: image or build context, port and extra ports, volumes and bind mounts, healthcheck path and command, dependencies with conditions, profiles, and environment split into committed params and required secrets. For example:
+For a service with extra ports, mounts, a profile and a dependency, the service block shows what will be written, not only what was dropped: image or build context, port and extra ports, volumes and bind mounts, healthcheck path and command, dependencies with conditions, profiles, restart policy, CPU and memory limits, and environment split into committed params and required secrets. For example:
 
 ```text
   web  (service)
@@ -40,6 +40,8 @@ For a service with extra ports, mounts, a profile and a dependency, the service 
     healthcheck: ["curl","-f","http://localhost:3000/health"] (interval 5s, timeout 3s, retries 12)
     depends:   db (service_healthy)
     profiles:  debug
+    restart:   unless-stopped
+    limits:    cpus 1, memory 256M
     env:       NODE_ENV, SECRET_TOKEN (committed params: NODE_ENV; required secrets: SECRET_TOKEN)
     write:     services/demo/web/service.json  [create]
 ```

@@ -1676,6 +1676,7 @@ describe("Compose command, healthcheck, ports and restart", () => {
         "  api:",
         "    image: ghcr.io/lycheeorg/lychee:latest",
         "    profiles: [nsfw]",
+        "    restart: unless-stopped",
         "    env_file:",
         "      - path: ./.env",
         "    tmpfs:",
@@ -1697,7 +1698,9 @@ describe("Compose command, healthcheck, ports and restart", () => {
       cpus: 2,
       memory: "2G",
     });
-    expect(formatPlan(plan, writes)).toContain("deploy.resources.reservations is not carried over");
+    const text = formatPlan(plan, writes);
+    expect(text).toContain("deploy.resources.reservations is not carried over");
+    expect(text).toContain("    restart:   unless-stopped\n    limits:    cpus 2, memory 2G\n");
   });
 
   it("names an env_file that does not exist instead of writing it silently", () => {
